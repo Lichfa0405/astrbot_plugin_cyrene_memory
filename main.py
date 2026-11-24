@@ -459,6 +459,8 @@ class CyreneMemoryPlugin(Star):
             return out
 
         parts = []
+        l0_spill = []    # 未进块的 L0 浮动条目
+        ident_spill = []  # 未进块的 identity 条目（恒定身份优先回收）
 
         # 1. 任务黑板（最高优先级，15%）
         active_tasks = self.storage.get_active_tasks(user_id, limit=3)
@@ -490,6 +492,7 @@ class CyreneMemoryPlugin(Star):
                     kept = take(ls, 0.10)
                     if len(kept) > 1:
                         parts.append("\n".join(kept))
+                    ident_spill = ls[len(kept):]
 
                 floating = [r for r in l0 if r['category'] != 'identity']
                 if floating:
@@ -500,6 +503,7 @@ class CyreneMemoryPlugin(Star):
                     kept = take(ls, 0.38)
                     if len(kept) > 1:
                         parts.append("\n".join(kept))
+                    l0_spill = ls[len(kept):]
 
         # 3.5 L1 工作记忆（12%，向量召回）——这部分原来 100% 只写不读
         if getattr(self, 'inject_l1', True):
@@ -549,6 +553,18 @@ class CyreneMemoryPlugin(Star):
                         parts.append("\n".join(kept))
             except Exception as e:
                 logger.warning(f"[Cyrene Memory] 读取 LivingMemory 失败: {e}")
+
+        # 6. 余量回收：L0 未被选中的条目按相关度续填，避免预算空转
+        spill_all = ident_spill + l0_spill
+        if spill_all and remaining[0] > 100:
+            extra = []
+            for ln in spill_all:
+                if len(ln) + 1 > remaining[0] - 40:
+                    break
+                extra.append(ln)
+                remaining[0] -= len(ln) + 1
+            if extra:
+                parts.append("### 长期记忆（补充）\n" + "\n".join(extra))
 
         if not parts:
             return ""
