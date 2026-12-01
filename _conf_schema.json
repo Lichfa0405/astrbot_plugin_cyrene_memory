@@ -127,8 +127,8 @@
       },
       "timeout": {
         "type": "int",
-        "default": 120,
-        "description": "请求超时时间（秒）"
+        "default": 30,
+        "description": "请求超时秒数（本地小模型 30 秒足够，过大会拖住整轮注入）"
       }
     }
   }

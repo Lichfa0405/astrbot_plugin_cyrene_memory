@@ -24,6 +24,13 @@ class CyreneMemoryPlugin(Star):
         self.storage = CyreneStorage()
         self.embedder = EmbeddingEngine(config)
 
+        # 后台任务登记（重载时统一取消，不留孤儿）与查询向量缓存（同一轮不重复请求）
+        self._bg_tasks = set()
+        self._qvec_cache = {}
+        self._qvec_ttl = 300.0
+        self._qvec_max = 64
+        self._embed_cooldown_until = 0.0
+
         inj = config.get("memory_injection", {})
         self.inject_enabled = inj.get("enabled", True)
         self.inject_l0 = inj.get("inject_l0", True)
@@ -86,7 +93,7 @@ class CyreneMemoryPlugin(Star):
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        loop.create_task(self._async_embed_and_save(rid, 'l1', f"{key}: {value}"))
+        self._track(loop.create_task(self._async_embed_and_save(rid, 'l1', f"{key}: {value}")))
 
     def _spawn_l2_embed(self, rid, content: str):
         """发起 L2 向量化，不阻塞调用方；embedder 未启用或不在事件循环里就跳过"""
@@ -97,7 +104,56 @@ class CyreneMemoryPlugin(Star):
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        loop.create_task(self._async_embed_and_save(rid, 'l2', content))
+        self._track(loop.create_task(self._async_embed_and_save(rid, 'l2', content)))
+
+    def _track(self, task):
+        """登记后台任务，结束后自动摘除。"""
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    async def _query_vector(self, query: str):
+        """查询向量：先查缓存，再带上失败冷却。
+
+        同一轮注入里 L2 召回、L1 召回、原文证据都会要同一份查询向量，
+        以前是三处各发一次 120 秒超时的请求；现在只发一次。
+        embedding 服务挂掉时冷却 120 秒，避免每轮都卡满超时。
+        """
+        if not query or not getattr(self, 'embedder', None) or not getattr(self.embedder, 'enabled', False):
+            return None
+        import time
+        now = time.time()
+        hit = self._qvec_cache.get(query)
+        if hit and now - hit[0] < self._qvec_ttl:
+            return hit[1]
+        if now < self._embed_cooldown_until:
+            return None
+        try:
+            vec = await self.embedder.get_embedding(query)
+        except Exception as e:
+            self._embed_cooldown_until = time.time() + 120
+            logger.warning(f"[Cyrene Memory] 查询向量失败，冷却 120s: {e}")
+            return None
+        if vec:
+            if len(self._qvec_cache) >= self._qvec_max:
+                oldest = min(self._qvec_cache, key=lambda k: self._qvec_cache[k][0])
+                self._qvec_cache.pop(oldest, None)
+            self._qvec_cache[query] = (time.time(), vec)
+        return vec
+
+    async def terminate(self):
+        """插件重载/卸载：取消登记过的后台任务，并清掉向量缓存。"""
+        pending = [t for t in self._bg_tasks if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            logger.info(f"[Cyrene Memory] 已取消 {len(pending)} 个后台任务")
+        self._bg_tasks.clear()
+        self._qvec_cache.clear()
+        try:
+            await super().terminate()
+        except Exception:
+            pass
 
     def _extract_tokens(self, text: str):
         """从当前输入里粗提关键词：去标点、去单字、去重，保留 2 字以上"""
@@ -141,7 +197,7 @@ class CyreneMemoryPlugin(Star):
         vec_hits = []
         if getattr(self, 'embedder', None) and self.embedder.enabled and query:
             try:
-                q_vec = await self.embedder.get_embedding(query)
+                q_vec = await self._query_vector(query)
                 if not q_vec:
                     raise RuntimeError("query embedding empty")
                 
@@ -244,7 +300,7 @@ class CyreneMemoryPlugin(Star):
         cand_sim = {}
         if getattr(self, 'embedder', None) and self.embedder.enabled:
             try:
-                q_vec = await self.embedder.get_embedding(query)
+                q_vec = await self._query_vector(query)
                 if q_vec:
                     all_embs = self.storage.get_all_embeddings('l1')
                     scored = []
@@ -488,7 +544,7 @@ class CyreneMemoryPlugin(Star):
                 qvec = None
                 if getattr(self, 'embedder', None) and getattr(self.embedder, 'enabled', False):
                     try:
-                        qvec = await self.embedder.get_embedding(query)
+                        qvec = await self._query_vector(query)
                     except Exception as e:
                         logger.warning(f"[Cyrene Memory] 召回段取查询向量失败，退化为纯关键词: {e}")
                 hits = recall_evidence(self.storage, user_id, query, limit=8, query_vector=qvec)
@@ -681,7 +737,7 @@ class CyreneMemoryPlugin(Star):
                 unreflected = self.storage.get_unreflected_l1(user_id, limit=trigger_count + 5)
                 if len(unreflected) >= trigger_count:
                     import asyncio
-                    asyncio.create_task(self._run_reflection(user_id, unreflected, refl_cfg))
+                    self._track(asyncio.create_task(self._run_reflection(user_id, unreflected, refl_cfg)))
         except Exception as e:
             logger.warning(f"[Cyrene Memory] L1 写入或反思触发失败: {e}")
 
@@ -891,7 +947,7 @@ class CyreneMemoryPlugin(Star):
         logger.info(f"[Cyrene Memory] L0 自动写入: user={user_id} [{category}] {key} = {value}")
         if rid and getattr(self, 'embedder', None):
             import asyncio
-            asyncio.create_task(self._async_embed_and_save(rid, 'l0', f"{key}: {value}"))
+            self._track(asyncio.create_task(self._async_embed_and_save(rid, 'l0', f"{key}: {value}")))
         yield f"已记录 L0：{category}/{key}"
 
     @filter.command("cyrene_l0_clear")

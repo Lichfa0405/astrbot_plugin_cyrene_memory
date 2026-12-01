@@ -13,7 +13,7 @@ class EmbeddingEngine:
         self.enabled = cfg.get("enabled", True)
         self.api_url = cfg.get("api_url", "http://127.0.0.1:11434/api/embed")
         self.model_name = cfg.get("model_name", "qwen3-embedding:0.6b")
-        self.timeout = cfg.get("timeout", 120)
+        self.timeout = cfg.get("timeout", 30)
 
     async def get_embedding(self, text: str) -> list[float]:
         if not self.enabled or not text.strip():
