@@ -65,7 +65,7 @@
       },
       "max_chars": {
         "type": "int",
-        "default": 1500,
+        "default": 3500,
         "description": "注入块最大字符数"
       }
     }
