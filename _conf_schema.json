@@ -58,6 +58,11 @@
         "default": true,
         "description": "注入 L2 长期事件"
       },
+      "inject_recall": {
+        "type": "bool",
+        "default": true,
+        "description": "L2 向量召回（关掉只用关键词）"
+      },
       "inject_livingmemory": {
         "type": "bool",
         "default": true,
