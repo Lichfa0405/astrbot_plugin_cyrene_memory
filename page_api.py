@@ -1,8 +1,19 @@
-"""Cyrene Memory 官方插件页面 API。"""
+"""Cyrene Memory 官方插件页面 API（P0 加固版）。
+
+安全模型（单用户个人插件）：
+  1. 数据主体由配置 `page_api.owner_user_id` 决定，缺省 110016396；
+  2. 所有查询强制按主体过滤，不再返回全库数据；
+  3. 修改 / 删除 / 移动前先校验记录归属，不属于主体一律拒绝；
+  4. 只读走 GET，任何写操作只走 POST（GET 修改已下线）；
+  5. 统一走 storage._conn()，保留 WAL 与 busy_timeout，不再裸连 sqlite3；
+  6. 跨表移动交给 storage.move_l0_atomic()，单事务完成。
+
+改动记录：2026-12-01 P0 修复，见项目文档 15_AstrBot侧审查与修复台账_20261201.md
+"""
 from __future__ import annotations
+
 import sqlite3
 import time
-import os
 
 try:
     from quart import request
@@ -11,46 +22,89 @@ except ImportError:
 
 PLUGIN_NAME = "astrbot_plugin_cyrene_memory"
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
+OWNER_DEFAULT = "110016396"
+
+_GET = ["GET"]
+_POST = ["POST"]
+
+
+def _deny(msg: str = "无权访问该记录") -> dict:
+    return {"ok": False, "denied": True, "msg": msg}
 
 
 class CyrenePageApi:
     def __init__(self, plugin) -> None:
         self.plugin = plugin
 
+    # ---------------- 路由 ----------------
     def register_routes(self) -> None:
         register = self.plugin.context.register_web_api
-        # --- GET 查询类 ---
-        register(f"{PAGE_API_PREFIX}/stats", self.get_stats, ["GET"], "Cyrene stats")
-        register(f"{PAGE_API_PREFIX}/l0", self.get_l0, ["GET"], "Cyrene L0 list")
-        register(f"{PAGE_API_PREFIX}/l1", self.get_l1, ["GET"], "Cyrene L1 list")
-        register(f"{PAGE_API_PREFIX}/l2", self.get_l2, ["GET"], "Cyrene L2 list")
-        register(f"{PAGE_API_PREFIX}/raw_logs", self.get_raw_logs, ["GET"], "Cyrene Raw Logs")
-        register(f"{PAGE_API_PREFIX}/relationship", self.get_relationship, ["GET"], "Cyrene Rel")
-        register(f"{PAGE_API_PREFIX}/tasks", self.get_tasks, ["GET"], "Cyrene Tasks")
-        register(f"{PAGE_API_PREFIX}/archives", self.get_archives, ["GET"], "Cyrene Archives")
-        
-        # --- 修改类 (全部单层下划线，同时支持 POST/GET，双管齐下) ---
-        register(f"{PAGE_API_PREFIX}/l0_update", self.update_l0, ["POST", "GET"], "Update L0")
-        register(f"{PAGE_API_PREFIX}/l0_simplify", self.simplify_l0, ["POST", "GET"], "Simplify L0")
-        register(f"{PAGE_API_PREFIX}/l0_summarize", self.summarize_l0, ["POST", "GET"], "Summarize L0")
-        register(f"{PAGE_API_PREFIX}/l0_move", self.move_l0, ["POST", "GET"], "Move L0")
-        register(f"{PAGE_API_PREFIX}/l0_delete", self.del_l0, ["POST", "GET"], "Delete L0")
-        register(f"{PAGE_API_PREFIX}/l1_delete", self.del_l1, ["POST", "GET"], "Delete L1")
-        register(f"{PAGE_API_PREFIX}/l2_delete", self.del_l2, ["POST", "GET"], "Delete L2")
+        # 查询类：只读，仅 GET
+        register(f"{PAGE_API_PREFIX}/stats", self.get_stats, _GET, "Cyrene stats")
+        register(f"{PAGE_API_PREFIX}/l0", self.get_l0, _GET, "Cyrene L0 list")
+        register(f"{PAGE_API_PREFIX}/l1", self.get_l1, _GET, "Cyrene L1 list")
+        register(f"{PAGE_API_PREFIX}/l2", self.get_l2, _GET, "Cyrene L2 list")
+        register(f"{PAGE_API_PREFIX}/raw_logs", self.get_raw_logs, _GET, "Cyrene Raw Logs")
+        register(f"{PAGE_API_PREFIX}/relationship", self.get_relationship, _GET, "Cyrene Rel")
+        register(f"{PAGE_API_PREFIX}/tasks", self.get_tasks, _GET, "Cyrene Tasks")
+        register(f"{PAGE_API_PREFIX}/archives", self.get_archives, _GET, "Cyrene Archives")
+        # 修改类：仅 POST
+        register(f"{PAGE_API_PREFIX}/l0_update", self.update_l0, _POST, "Update L0")
+        register(f"{PAGE_API_PREFIX}/l0_simplify", self.simplify_l0, _POST, "Simplify L0")
+        register(f"{PAGE_API_PREFIX}/l0_summarize", self.summarize_l0, _POST, "Summarize L0")
+        register(f"{PAGE_API_PREFIX}/l0_move", self.move_l0, _POST, "Move L0")
+        register(f"{PAGE_API_PREFIX}/l0_delete", self.del_l0, _POST, "Delete L0")
+        register(f"{PAGE_API_PREFIX}/l1_delete", self.del_l1, _POST, "Delete L1")
+        register(f"{PAGE_API_PREFIX}/l2_delete", self.del_l2, _POST, "Delete L2")
+
+    # ---------------- 公共工具 ----------------
+    def _owner(self) -> str:
+        """当前数据主体。配置读不到时回落到内置默认值。"""
+        try:
+            cfg = self.plugin.config or {}
+        except Exception:
+            cfg = {}
+        owner = None
+        try:
+            owner = (cfg.get("page_api") or {}).get("owner_user_id")
+        except Exception:
+            owner = None
+        if not owner:
+            owner = cfg.get("owner_user_id") if isinstance(cfg, dict) else None
+        return str(owner or OWNER_DEFAULT)
+
+    def _conn(self):
+        return self.plugin.storage._conn()
+
+    def _owned_row(self, conn, table: str, rid):
+        """按 id 取记录并校验归属。table 只接受内部常量。"""
+        if rid in (None, "", 0):
+            return None
+        try:
+            row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (rid,)).fetchone()
+        except sqlite3.Error:
+            return None
+        if row is None:
+            return None
+        keys = row.keys()
+        if "user_id" not in keys:
+            return None
+        return row if str(row["user_id"]) == self._owner() else None
 
     async def _extract_data(self):
-        """最强参数提取器：不管 GET 还是 POST，绝不落空"""
+        """兼容 POST JSON 与查询串，绝不落空。"""
         try:
             if request.method == "POST":
-                try:
-                    data = await request.get_json()
-                    if data: return data
-                except Exception:
+                for getter in ("get_json", "json"):
                     try:
-                        data = await request.json()
-                        if data: return data
+                        data = getattr(request, getter)
+                        data = data() if callable(data) else data
+                        if hasattr(data, "__await__"):
+                            data = await data
+                        if data:
+                            return data
                     except Exception:
-                        pass
+                        continue
             if request.args:
                 return dict(request.args)
         except Exception:
@@ -59,65 +113,84 @@ class CyrenePageApi:
 
     # ---------------- 查询类 ----------------
     async def get_stats(self):
-        conn = sqlite3.connect(self.plugin.storage.db_path)
+        owner = self._owner()
+        conn = self._conn()
         try:
-            n0 = conn.execute("SELECT COUNT(*) FROM l0_profile").fetchone()[0]
-            n1 = conn.execute("SELECT COUNT(*) FROM l1_working").fetchone()[0]
-            n2 = conn.execute("SELECT COUNT(*) FROM l2_events").fetchone()[0]
-            nrel = conn.execute("SELECT COUNT(*) FROM relationship_state").fetchone()[0]
-            ntasks = conn.execute("SELECT COUNT(*) FROM tasks WHERE status != 'done'").fetchone()[0]
-            nraw = conn.execute("SELECT COUNT(*) FROM raw_logs").fetchone()[0]
+            def count(sql: str) -> int:
+                return conn.execute(sql, (owner,)).fetchone()[0]
+
+            return {
+                "l0": count("SELECT COUNT(*) FROM l0_profile WHERE user_id = ?"),
+                "l1": count("SELECT COUNT(*) FROM l1_working WHERE user_id = ?"),
+                "l2": count("SELECT COUNT(*) FROM l2_events WHERE user_id = ?"),
+                "rel": count("SELECT COUNT(*) FROM relationship_state WHERE user_id = ?"),
+                "tasks": count("SELECT COUNT(*) FROM tasks WHERE user_id = ? AND status != 'done'"),
+                "raw": count("SELECT COUNT(*) FROM raw_logs WHERE user_id = ?"),
+            }
         finally:
             conn.close()
-        return {"l0": n0, "l1": n1, "l2": n2, "rel": nrel, "tasks": ntasks, "raw": nraw}
 
     async def get_l0(self):
-        return {"items": self.plugin.storage.get_l0()}
+        return {"items": self.plugin.storage.get_l0(self._owner())}
 
     async def get_l1(self):
-        return {"items": self.plugin.storage.get_l1_working("110016396")}
+        return {"items": self.plugin.storage.get_l1_working(self._owner())}
 
     async def get_l2(self):
-        conn = sqlite3.connect(self.plugin.storage.db_path)
-        conn.row_factory = sqlite3.Row
+        conn = self._conn()
         try:
-            rows = conn.execute("SELECT id, user_id, content, sentiment, tags, importance, created_at, emotion_note FROM l2_events ORDER BY created_at DESC LIMIT 200").fetchall()
+            rows = conn.execute(
+                "SELECT id, user_id, content, sentiment, tags, importance, created_at, emotion_note "
+                "FROM l2_events WHERE user_id = ? ORDER BY created_at DESC LIMIT 200",
+                (self._owner(),),
+            ).fetchall()
             return {"items": [dict(r) for r in rows]}
         finally:
             conn.close()
 
     async def get_raw_logs(self):
-        conn = sqlite3.connect(self.plugin.storage.db_path)
-        conn.row_factory = sqlite3.Row
+        conn = self._conn()
         try:
-            rows = conn.execute("SELECT id, user_id, role, substr(content,1,200) AS preview, created_at FROM raw_logs ORDER BY created_at DESC LIMIT 200").fetchall()
+            rows = conn.execute(
+                "SELECT id, user_id, role, substr(content,1,200) AS preview, created_at "
+                "FROM raw_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 200",
+                (self._owner(),),
+            ).fetchall()
             return {"items": [dict(r) for r in rows]}
         finally:
             conn.close()
 
     async def get_relationship(self):
-        conn = sqlite3.connect(self.plugin.storage.db_path)
-        conn.row_factory = sqlite3.Row
+        conn = self._conn()
         try:
-            rows = conn.execute("SELECT * FROM relationship_state ORDER BY updated_at DESC").fetchall()
+            rows = conn.execute(
+                "SELECT * FROM relationship_state WHERE user_id = ? ORDER BY updated_at DESC",
+                (self._owner(),),
+            ).fetchall()
             return {"items": [dict(r) for r in rows]}
         finally:
             conn.close()
 
     async def get_tasks(self):
-        return {"items": self.plugin.storage.get_all_tasks("110016396")}
+        return {"items": self.plugin.storage.get_all_tasks(self._owner())}
 
     async def get_archives(self):
         return {"items": self.plugin.storage.get_archives()}
 
-    # ---------------- 修改类 ----------------
+    # ---------------- 修改类（仅 POST） ----------------
     async def update_l0(self):
         data = await self._extract_data()
         rid, val = data.get("id"), data.get("value")
-        if not rid or val is None: return {"ok": False, "msg": "缺少参数"}
-        conn = sqlite3.connect(self.plugin.storage.db_path)
+        if not rid or val is None:
+            return {"ok": False, "msg": "缺少参数"}
+        conn = self._conn()
         try:
-            conn.execute("UPDATE l0_profile SET value = ?, updated_at = ? WHERE id = ?", (val, time.time(), rid))
+            if not self._owned_row(conn, "l0_profile", rid):
+                return _deny()
+            conn.execute(
+                "UPDATE l0_profile SET value = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                (val, time.time(), rid, self._owner()),
+            )
             conn.commit()
             return {"ok": True, "value": val}
         finally:
@@ -126,11 +199,22 @@ class CyrenePageApi:
     async def simplify_l0(self):
         data = await self._extract_data()
         rid, text = data.get("id"), data.get("value")
+        if not rid or text is None:
+            return {"ok": False, "msg": "缺少参数"}
+        conn = self._conn()
+        try:
+            if not self._owned_row(conn, "l0_profile", rid):
+                return _deny()
+        finally:
+            conn.close()
         prompt = "请将以下内容精简到30字以内，保留核心事实：" + chr(10) + chr(10) + text
         new_val = await self.plugin._get_llm_response(prompt)
-        conn = sqlite3.connect(self.plugin.storage.db_path)
+        conn = self._conn()
         try:
-            conn.execute("UPDATE l0_profile SET value = ?, updated_at = ? WHERE id = ?", (new_val, time.time(), rid))
+            conn.execute(
+                "UPDATE l0_profile SET value = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                (new_val, time.time(), rid, self._owner()),
+            )
             conn.commit()
             return {"ok": True, "value": new_val}
         finally:
@@ -138,20 +222,43 @@ class CyrenePageApi:
 
     async def summarize_l0(self):
         data = await self._extract_data()
-        rid, category, key, old_val = data.get("id"), data.get("category"), data.get("key"), data.get("value")
-        conn = sqlite3.connect(self.plugin.storage.db_path)
-        conn.row_factory = sqlite3.Row
+        rid = data.get("id")
+        key, old_val = data.get("key"), data.get("value")
+        if not rid or not key:
+            return {"ok": False, "msg": "缺少参数"}
+        owner = self._owner()
+        conn = self._conn()
         try:
-            l2_rows = conn.execute("SELECT content FROM l2_events WHERE content LIKE ? ORDER BY created_at DESC LIMIT 5", ("%"+key+"%",)).fetchall()
-            l1_rows = conn.execute("SELECT role, content FROM raw_logs WHERE content LIKE ? ORDER BY created_at DESC LIMIT 10", ("%"+key+"%",)).fetchall()
-            archive_hits = self.plugin.storage.search_archives(key, limit=10)
-            nl = chr(10)
-            context = "【L2】" + nl + nl.join([r["content"] for r in l2_rows]) + nl
-            context += "【L1】" + nl + nl.join([r["role"] + ": " + r["content"] for r in l1_rows]) + nl
-            context += "【归档】" + nl + nl.join(archive_hits)
-            prompt = "重新总结键名 '" + key + "'。旧值：" + old_val + nl + "上下文：" + nl + context + nl + nl + "直接输出更新后的值："
-            new_val = await self.plugin._get_llm_response(prompt)
-            conn.execute("UPDATE l0_profile SET value = ?, updated_at = ? WHERE id = ?", (new_val, time.time(), rid))
+            if not self._owned_row(conn, "l0_profile", rid):
+                return _deny()
+            l2_rows = conn.execute(
+                "SELECT content FROM l2_events WHERE user_id = ? AND content LIKE ? "
+                "ORDER BY created_at DESC LIMIT 5",
+                (owner, "%" + key + "%"),
+            ).fetchall()
+            l1_rows = conn.execute(
+                "SELECT role, content FROM raw_logs WHERE user_id = ? AND content LIKE ? "
+                "ORDER BY created_at DESC LIMIT 10",
+                (owner, "%" + key + "%"),
+            ).fetchall()
+        finally:
+            conn.close()
+        archive_hits = self.plugin.storage.search_archives(key, limit=10)
+        nl = chr(10)
+        context = "【L2】" + nl + nl.join([r["content"] for r in l2_rows]) + nl
+        context += "【L1】" + nl + nl.join([r["role"] + ": " + r["content"] for r in l1_rows]) + nl
+        context += "【归档】" + nl + nl.join(archive_hits)
+        prompt = (
+            "重新总结键名 '" + key + "'。旧值：" + (old_val or "") + nl + "上下文：" + nl
+            + context + nl + nl + "直接输出更新后的值："
+        )
+        new_val = await self.plugin._get_llm_response(prompt)
+        conn = self._conn()
+        try:
+            conn.execute(
+                "UPDATE l0_profile SET value = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                (new_val, time.time(), rid, owner),
+            )
             conn.commit()
             return {"ok": True, "value": new_val}
         finally:
@@ -160,53 +267,40 @@ class CyrenePageApi:
     async def move_l0(self):
         data = await self._extract_data()
         rid, target = data.get("id"), data.get("target")
-        if not rid or target not in ('l1', 'l2'): return {"ok": False, "msg": "参数错误"}
-        conn = sqlite3.connect(self.plugin.storage.db_path)
-        conn.row_factory = sqlite3.Row
+        if not rid or target not in ("l1", "l2"):
+            return {"ok": False, "msg": "参数错误"}
         try:
-            row = conn.execute("SELECT * FROM l0_profile WHERE id = ?", (rid,)).fetchone()
-            if not row: return {"ok": False, "msg": "记录不存在"}
-            if target == 'l1':
-                self.plugin.storage.upsert_l1_working(row['user_id'], row['key'], row['value'])
-            else:
-                self.plugin.storage.append_l2(row['user_id'], content=f"[{row['key']}] {row['value']}", importance=0.5, sentiment="neutral")
-            conn.execute("DELETE FROM l0_profile WHERE id = ?", (rid,))
-            conn.commit()
-            return {"ok": True}
+            moved = self.plugin.storage.move_l0_atomic(int(rid), target, self._owner())
+        except ValueError:
+            return {"ok": False, "msg": "参数错误"}
         except Exception as e:
             return {"ok": False, "msg": str(e)}
-        finally:
-            conn.close()
+        if not moved:
+            return _deny("记录不存在或不属于当前主体")
+        return {"ok": True}
 
     async def del_l0(self):
-        data = await self._extract_data()
-        rid = data.get("id")
-        conn = sqlite3.connect(self.plugin.storage.db_path)
-        try:
-            conn.execute("DELETE FROM l0_profile WHERE id = ?", (rid,))
-            conn.commit()
-        finally:
-            conn.close()
-        return {"ok": True, "deleted": rid}
+        return await self._delete("l0_profile")
 
     async def del_l1(self):
-        data = await self._extract_data()
-        rid = data.get("id")
-        conn = sqlite3.connect(self.plugin.storage.db_path)
-        try:
-            conn.execute("DELETE FROM l1_working WHERE id = ?", (rid,))
-            conn.commit()
-        finally:
-            conn.close()
-        return {"ok": True, "deleted": rid}
+        return await self._delete("l1_working")
 
     async def del_l2(self):
+        return await self._delete("l2_events")
+
+    async def _delete(self, table: str) -> dict:
         data = await self._extract_data()
         rid = data.get("id")
-        conn = sqlite3.connect(self.plugin.storage.db_path)
+        if not rid:
+            return {"ok": False, "msg": "缺少参数"}
+        conn = self._conn()
         try:
-            conn.execute("DELETE FROM l2_events WHERE id = ?", (rid,))
+            if not self._owned_row(conn, table, rid):
+                return _deny()
+            conn.execute(
+                f"DELETE FROM {table} WHERE id = ? AND user_id = ?", (rid, self._owner())
+            )
             conn.commit()
+            return {"ok": True, "deleted": rid}
         finally:
             conn.close()
-        return {"ok": True, "deleted": rid}

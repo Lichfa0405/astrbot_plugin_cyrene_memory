@@ -649,3 +649,51 @@ class CyreneStorage:
             conn.commit()
         finally:
             conn.close()
+
+    # ---------- 页面 API 专用：单事务跨表移动 ----------
+    def move_l0_atomic(self, rid: int, target: str, user_id: str) -> bool:
+        """把一条 L0 记录移动到 L1 或 L2。写入目标表与删除源表在同一事务内完成。
+
+        返回 True 表示移动成功；False 表示记录不存在或不属于该用户。
+        """
+        if target not in ("l1", "l2"):
+            raise ValueError("target 只能是 l1 或 l2")
+        now = time.time()
+        conn = self._conn()
+        try:
+            row = conn.execute(
+                "SELECT * FROM l0_profile WHERE id = ? AND user_id = ?", (rid, user_id)
+            ).fetchone()
+            if not row:
+                return False
+            if target == "l1":
+                exist = conn.execute(
+                    "SELECT id FROM l1_working WHERE user_id = ? AND key = ?",
+                    (user_id, row["key"]),
+                ).fetchone()
+                if exist:
+                    conn.execute(
+                        "UPDATE l1_working SET value = ?, updated_at = ? WHERE id = ?",
+                        (row["value"], now, exist["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO l1_working (user_id, key, value, updated_at) VALUES (?, ?, ?, ?)",
+                        (user_id, row["key"], row["value"], now),
+                    )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO l2_events (user_id, event_time, content, entities, sentiment, tags, importance, created_at, emotion_note)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (user_id, now, f"[{row['key']}] {row['value']}", "[]", "neutral", "[]", 0.5, now, ""),
+                )
+            conn.execute("DELETE FROM l0_profile WHERE id = ? AND user_id = ?", (rid, user_id))
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
