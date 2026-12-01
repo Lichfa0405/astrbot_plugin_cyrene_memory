@@ -101,7 +101,7 @@ score = 相关度 × (0.30 + 0.70 × 0.5 ^ (天数 / 半衰期))
 
 ## 反思器
 
-`raw_logs` 攒够 10 条未反思原料时，后台起一轮反思。
+`raw_logs` 攒够 15 条未反思原料时，后台起一轮反思。
 
 **prompt 的骨架**：
 
@@ -176,7 +176,7 @@ L2 写入前先查重，阈值 0.80：
   "memory_injection": { "enabled": true, "max_chars": 3500 },
   "reflection": {
     "enabled": true,
-    "trigger_count": 10,
+    "trigger_count": 15,
     "primary_provider_id": "zhipu/glm-4.7-flash",
     "fallback_provider_id": "deepseek/deepseek-flash",
     "max_retries": 1
@@ -189,7 +189,7 @@ L2 写入前先查重，阈值 0.80：
 }
 ```
 
-`trigger_count` 是最需要调的旋钮。太小，原料不够，反思器会凑废话；太大，信息压太久才落库。10 是当前的经验值。
+`trigger_count` 是最需要调的旋钮。太小，原料不够，反思器会凑废话；太大，信息压太久才落库。15 是当前的经验值。
 
 ---
 

@@ -15,7 +15,7 @@ from .recall import recall as recall_evidence
 from .page_api import CyrenePageApi
 
 
-@register("astrbot_plugin_cyrene_memory", "Lichfa0405", "基于 Cyrene Agent 理念的分层记忆插件，只读兼容 LivingMemory", "v1.0.0", "https://github.com/Lichfa0405/astrbot_plugin_cyrene_memory")
+@register("astrbot_plugin_cyrene_memory", "Lichfa0405", "基于 Cyrene Agent 理念的分层记忆插件，只读兼容 LivingMemory", "v2.1.2", "https://github.com/Lichfa0405/astrbot_plugin_cyrene_memory")
 class CyreneMemoryPlugin(Star):
     def __init__(self, context: Context, config: dict):
         super().__init__(context)
