@@ -29,7 +29,15 @@ class LivingMemoryReader:
                         out.extend(x.strip() for x in v.split(",") if x.strip())
         return out
 
-    def _query(self, conds, limit, min_importance):
+    @staticmethod
+    def _like(text: str) -> str:
+        """把外部文本转成 LIKE 参数：转义通配符，配合 ESCAPE '\\' 使用。"""
+        raw = str(text).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return f"%{raw}%"
+
+    def _query(self, conds, params, limit, min_importance):
+        """conds 只能是本类内部写死的占位符片段（如 "a.content LIKE ? ESCAPE '\\'"），
+        所有外部值一律走 params，绝不拼进 SQL 文本。"""
         if not conds:
             return []
         sql = f"""
@@ -46,7 +54,7 @@ class LivingMemoryReader:
         try:
             conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
             conn.row_factory = sqlite3.Row
-            rows = conn.execute(sql, (min_importance, limit)).fetchall()
+            rows = conn.execute(sql, tuple(params) + (min_importance, limit)).fetchall()
             conn.close()
             cleaned = []
             for r in rows:
@@ -68,28 +76,34 @@ class LivingMemoryReader:
 
         # 语义轨：关键词搜索
         if keyword:
-            conds = []
+            conds, params = [], []
             for kw in keyword.split():
-                conds.append(f"a.content LIKE '%{kw}%'")
-                conds.append(f"d.text LIKE '%{kw}%'")
-            rows = self._query(conds, limit, min_importance)
+                like = self._like(kw)
+                conds += ["a.content LIKE ? ESCAPE '\\'", "d.text LIKE ? ESCAPE '\\'"]
+                params += [like, like]
+            rows = self._query(conds, params, limit, min_importance)
             return [self._normalize(r, keyword) for r in rows]
 
         # 私聊轨
-        private_conds = [f"a.session_id LIKE '%{u}%'" for u in self.umos]
-        private_rows = self._query(private_conds, limit, min_importance)
+        private_conds, private_params = [], []
+        for u in self.umos:
+            private_conds.append("a.session_id LIKE ? ESCAPE '\\'")
+            private_params.append(self._like(u))
+        private_rows = self._query(private_conds, private_params, limit, min_importance)
 
         # 群聊身份轨
-        alias_conds = []
+        alias_conds, alias_params = [], []
         for a in self.aliases:
-            alias_conds.append(f"a.content LIKE '%{a}%'")
-            alias_conds.append(f"d.text LIKE '%{a}%'")
+            like = self._like(a)
+            alias_conds += ["a.content LIKE ? ESCAPE '\\'", "d.text LIKE ? ESCAPE '\\'"]
+            alias_params += [like, like]
         group_rows = []
         if alias_conds:
             group_conds = [
-                f"(a.session_id LIKE '%{self.group_pattern}%' AND ({' OR '.join(alias_conds)}))"
+                "(a.session_id LIKE ? ESCAPE '\\' AND (" + " OR ".join(alias_conds) + "))"
             ]
-            group_rows = self._query(group_conds, limit, min_importance)
+            group_params = [self._like(self.group_pattern)] + alias_params
+            group_rows = self._query(group_conds, group_params, limit, min_importance)
 
         # 合并去重：私聊优先
         seen, merged = set(), []
