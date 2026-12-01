@@ -595,6 +595,116 @@ class CyreneStorage:
         finally:
             conn.close()
 
+    # ---------- Reflection 批次状态机 ----------
+    REFLECTION_STALE_SECONDS = 600
+
+    def _ensure_reflection_table(self, conn):
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS reflection_batches (
+                batch_id     TEXT PRIMARY KEY,
+                user_id      TEXT NOT NULL,
+                raw_ids      TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                state        TEXT NOT NULL CHECK(state IN ('pending','writing','committed','failed')),
+                error        TEXT,
+                created_at   REAL NOT NULL,
+                updated_at   REAL NOT NULL
+            )
+        """)
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_reflection_hash "
+                     "ON reflection_batches(user_id, content_hash)")
+        conn.commit()
+
+    def claim_reflection(self, user_id: str, raw_rows: list):
+        """申请一次反思批次。返回 (batch_id, 状态)；状态为 claimed/busy/duplicate。"""
+        import time, uuid, hashlib, json
+        if not raw_rows:
+            return None, "empty"
+        ids = sorted(int(r["id"]) for r in raw_rows)
+        sid = ",".join(str(i) for i in ids)
+        chash = hashlib.sha256(
+            json.dumps([[int(r["id"]), r["role"], r["content"]] for r in raw_rows],
+                       ensure_ascii=False, sort_keys=True).encode()
+        ).hexdigest()
+        conn = self._conn()
+        try:
+            self._ensure_reflection_table(conn)
+            now = time.time()
+            # 清扫超时未收尾的批次，避免一次崩溃永久堵死该用户
+            conn.execute(
+                "UPDATE reflection_batches SET state='failed', error='stale', updated_at=? "
+                "WHERE user_id=? AND state IN ('pending','writing') AND updated_at < ?",
+                (now, user_id, now - self.REFLECTION_STALE_SECONDS),
+            )
+            row = conn.execute(
+                "SELECT batch_id, state, content_hash FROM reflection_batches "
+                "WHERE user_id=? AND state IN ('pending','writing') ORDER BY updated_at DESC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+            if row:
+                conn.commit()
+                return None, "busy"
+            dup = conn.execute(
+                "SELECT state FROM reflection_batches WHERE user_id=? AND content_hash=?",
+                (user_id, chash),
+            ).fetchone()
+            if dup and dup[0] == "committed":
+                conn.commit()
+                return None, "duplicate"
+            batch_id = str(uuid.uuid4())
+            conn.execute(
+                "INSERT OR REPLACE INTO reflection_batches "
+                "(batch_id,user_id,raw_ids,content_hash,state,error,created_at,updated_at) "
+                "VALUES (?,?,?,?,'pending',NULL,?,?)",
+                (batch_id, user_id, sid, chash, now, now),
+            )
+            conn.commit()
+            return batch_id, "claimed"
+        finally:
+            conn.close()
+
+    def set_reflection_state(self, batch_id: str, state: str, error: str | None = None):
+        import time
+        conn = self._conn()
+        try:
+            self._ensure_reflection_table(conn)
+            conn.execute(
+                "UPDATE reflection_batches SET state=?, error=?, updated_at=? WHERE batch_id=?",
+                (state, error, time.time(), batch_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def commit_reflection(self, batch_id: str, raw_ids: list, user_id: str):
+        """把「原料标记已反思」与「批次置 committed」放进同一个事务。"""
+        import time
+        if not raw_ids:
+            return False
+        conn = self._conn()
+        try:
+            self._ensure_reflection_table(conn)
+            placeholders = ",".join("?" * len(raw_ids))
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    f"UPDATE raw_logs SET is_reflected = 1 "
+                    f"WHERE id IN ({placeholders}) AND user_id = ?", list(raw_ids) + [user_id]
+                )
+                if cur.rowcount != len(raw_ids):
+                    raise RuntimeError(f"标记行数不符: {cur.rowcount}/{len(raw_ids)}")
+                conn.execute(
+                    "UPDATE reflection_batches SET state='committed', updated_at=?, error=NULL "
+                    "WHERE batch_id=?", (time.time(), batch_id)
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            return True
+        finally:
+            conn.close()
+
     def mark_l1_reflected(self, ids: list):
         if not ids: return
         conn = self._conn()
