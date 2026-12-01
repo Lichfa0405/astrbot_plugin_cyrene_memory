@@ -10,15 +10,37 @@ except ImportError:
 
 DB_PATH = "/root/astrbot-data/data/plugin_data/astrbot_plugin_cyrene_memory/cyrene_memory.db"
 
+
+def resolve_db_path(db_path: str | None = None) -> str:
+    """数据库位置，按优先级：
+
+    1. 显式传入的 db_path（脚本 / 测试用）
+    2. 环境变量 CYRENE_DB
+    3. AstrBot 的插件数据目录（部署迁到别的机器也能对上）
+    4. 最后才退回旧硬编码路径，保证已有安装的库不被搬走
+    """
+    if db_path:
+        return db_path
+    env = os.environ.get("CYRENE_DB")
+    if env:
+        return env
+    try:
+        from astrbot.core.star.star_tools import StarTools
+
+        return str(StarTools.get_data_dir("astrbot_plugin_cyrene_memory") / "cyrene_memory.db")
+    except Exception:
+        return DB_PATH
+
 # 结构版本号：任何 CREATE / ALTER / 索引变更都必须 +1，并同步写进 CHANGELOG.md。
 # 库里的 meta.schema_version 只由迁移脚本改写，代码启动只做比对与告警，不自动追平。
 SCHEMA_VERSION = 2
 
 
 class CyreneStorage:
-    def __init__(self, db_path: str = DB_PATH):
-        self.db_path = db_path
-        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    def __init__(self, db_path: str | None = None):
+        self.db_path = resolve_db_path(db_path)
+        parent = os.path.dirname(self.db_path) or "."
+        os.makedirs(parent, exist_ok=True)
         self._init_db()
 
     def _init_db(self):
