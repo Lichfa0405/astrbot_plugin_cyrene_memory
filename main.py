@@ -736,8 +736,15 @@ class CyreneMemoryPlugin(Star):
                 trigger_count = refl_cfg.get("trigger_count", 15)
                 unreflected = self.storage.get_unreflected_l1(user_id, limit=trigger_count + 5)
                 if len(unreflected) >= trigger_count:
-                    import asyncio
-                    self._track(asyncio.create_task(self._run_reflection(user_id, unreflected, refl_cfg)))
+                    # 批次先去重再起任务：同一用户同一批原料只跑一次
+                    batch_id, claim_state = self.storage.claim_reflection(user_id, unreflected)
+                    if batch_id:
+                        import asyncio
+                        self._track(asyncio.create_task(
+                            self._run_reflection(user_id, unreflected, refl_cfg, batch_id=batch_id)
+                        ))
+                    else:
+                        logger.info(f"[Cyrene Memory] 反思跳过：{claim_state}")
         except Exception as e:
             logger.warning(f"[Cyrene Memory] L1 写入或反思触发失败: {e}")
 
@@ -1134,7 +1141,7 @@ class CyreneMemoryPlugin(Star):
             conn.close()
 
     # ================= 反思引擎 =================
-    async def _run_reflection(self, user_id: str, messages: list, config: dict):
+    async def _run_reflection(self, user_id: str, messages: list, config: dict, batch_id: str | None = None):
         """后台异步反思任务"""
         logger.info(f"[Cyrene Memory] 启动后台反思, 用户={user_id}, 消息数={len(messages)}")
         
@@ -1323,7 +1330,15 @@ l0 最多 2 条，默认 0 条。l2 最多 3 条，默认 0 条。value 控制�
                 logger.info(f"[Cyrene Memory] 反思完成: L0 写入 {len(data.get('l0', []))} 条, L2 写入 {len(data.get('l2', []))} 条")
                 
             # 标记已反思
-            self.storage.mark_l1_reflected([m['id'] for m in messages])
+            _ids = [m['id'] for m in messages]
+            if batch_id:
+                try:
+                    self.storage.commit_reflection(batch_id, _ids, user_id)
+                except Exception as e:
+                    logger.warning(f"[Cyrene Memory] 反思批次提交失败，原料保持未标记: {e}")
+                    self.storage.set_reflection_state(batch_id, "failed", str(e))
+            else:
+                self.storage.mark_l1_reflected(_ids)
             
             # 归档清理逻辑
             import sqlite3, json, os, zipfile, time

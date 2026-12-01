@@ -360,60 +360,126 @@ class CyreneStorage:
             # 自动归档检查
             count = conn.execute("SELECT COUNT(*) FROM raw_logs").fetchone()[0]
             if count >= 100:
-                self._archive_l1_batch(conn)
+                self._archive_l1_batch()
         finally:
             conn.close()
 
-    def _archive_l1_batch(self, conn):
-        import os, zipfile, json, time
-        try:
-            # 优先切片【已反思】的最老 50 条，避免把还没被提炼的原始对话删掉。
-            rows = conn.execute(
-                "SELECT * FROM raw_logs WHERE is_reflected = 1 ORDER BY created_at ASC LIMIT 50"
-            ).fetchall()
+    def _archive_l1_batch(self):
+        """按用户切片归档。先落 candidate、再原子写 ZIP、最后单事务删除。
 
-            # 兜底：若已反思的不足，退回按 30 天宽限期切片，防止库无限膨胀
+        旧实现先写 ZIP 再 DELETE，两步之间失败会留下孤儿 ZIP 并允许重跑重复归档。
+        新实现以 archive_batches 表为状态机：candidate -> committed，重跑幂等。
+        """
+        import os, zipfile, json, time, uuid, hashlib
+
+        conn = self._conn()
+        try:
+            users = [r[0] for r in conn.execute("SELECT DISTINCT user_id FROM raw_logs")]
+        finally:
+            conn.close()
+        for uid in users:
+            try:
+                self.archive_batch_for_user(uid)
+            except Exception as e:
+                logger.warning(f"[Cyrene Memory] 用户 {uid} 归档失败: {e}")
+
+    def _ensure_archive_table(self, conn):
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS archive_batches (
+                archive_id    TEXT PRIMARY KEY,
+                user_id       TEXT NOT NULL,
+                source_kind   TEXT NOT NULL,
+                source_ids    TEXT NOT NULL,
+                payload_sha256 TEXT NOT NULL,
+                zip_path      TEXT NOT NULL,
+                state         TEXT NOT NULL CHECK(state IN ('candidate','committed','failed')),
+                created_at    REAL NOT NULL,
+                committed_at  REAL
+            )
+        """)
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_archive_source "
+            "ON archive_batches(source_kind, user_id, source_ids)"
+        )
+        conn.commit()
+
+    def archive_batch_for_user(self, user_id: str):
+        """对单个用户执行一次归档。返回 committed / skip / empty。"""
+        import os, zipfile, json, time, uuid, hashlib
+
+        conn = self._conn()
+        conn.row_factory = sqlite3.Row
+        try:
+            self._ensure_archive_table(conn)
+            rows = conn.execute(
+                "SELECT * FROM raw_logs WHERE user_id = ? AND is_reflected = 1 "
+                "ORDER BY created_at ASC LIMIT 50", (user_id,)
+            ).fetchall()
             if not rows:
                 grace_cutoff = time.time() - 30 * 86400
                 rows = conn.execute(
-                    "SELECT * FROM raw_logs WHERE created_at < ? ORDER BY created_at ASC LIMIT 50",
-                    (grace_cutoff,)
+                    "SELECT * FROM raw_logs WHERE user_id = ? AND created_at < ? "
+                    "ORDER BY created_at ASC LIMIT 50", (user_id, grace_cutoff)
                 ).fetchall()
-
             if not rows:
-                return
-            
-            start_ts = rows[0]["created_at"]
-            end_ts = rows[-1]["created_at"]
-            fmt = "%Y%m%d_%H%M%S"
-            start_str = time.strftime(fmt, time.localtime(start_ts))
-            end_str = time.strftime(fmt, time.localtime(end_ts))
-            start_id = rows[0]["id"]
-            end_id = rows[-1]["id"]
-            
-            archive_dir = os.path.join(os.path.dirname(self.db_path), "archives")
+                return "empty"
+
+            ids = sorted(int(r["id"]) for r in rows)
+            sid = ",".join(str(i) for i in ids)
+            payload = hashlib.sha256(
+                json.dumps([dict(r) for r in rows], ensure_ascii=False, sort_keys=True, default=str).encode()
+            ).hexdigest()
+            archive_id = str(uuid.uuid5(uuid.NAMESPACE_OID, f"raw_logs|{user_id}|{sid}|{payload}"))
+
+            prev = conn.execute(
+                "SELECT state, zip_path FROM archive_batches WHERE archive_id = ?", (archive_id,)
+            ).fetchone()
+            if prev and prev["state"] == "committed":
+                return "skip"
+
+            archive_dir = os.path.join(os.path.dirname(self.db_path), "archives", f"user_{user_id}")
             os.makedirs(archive_dir, exist_ok=True)
-            
-            zip_name = f"l1_{start_str}__{end_str}_ID{start_id}-{end_id}.zip"
-            zip_path = os.path.join(archive_dir, zip_name)
-            jsonl_path = os.path.join(archive_dir, f"temp_{start_id}_{end_id}.jsonl")
-            
-            # 使用 print 写入，彻底避免换行符转义问题
-            with open(jsonl_path, "w", encoding="utf-8") as f_out:
-                for r in rows:
-                    print(json.dumps(dict(r), ensure_ascii=False), file=f_out)
-            
-            with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-                zf.write(jsonl_path, os.path.basename(jsonl_path).replace("temp_", "l1_data_"))
-            
-            os.remove(jsonl_path)
-            
-            ids = [str(r["id"]) for r in rows]
-            conn.execute(f"DELETE FROM raw_logs WHERE id IN ({','.join(ids)})")
-            conn.commit()
-            print(f"[Cyrene Memory] 切片归档完成: {zip_name}")
-        except Exception as e:
-            print(f"[Cyrene Memory] 切片归档失败: {e}")
+            zip_path = os.path.join(archive_dir, f"raw_{ids[0]}-{ids[-1]}.zip")
+
+            need_zip = not (prev and prev["state"] == "candidate" and os.path.exists(zip_path))
+            if need_zip:
+                tmp_path = zip_path + ".tmp"
+                with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr("raw_logs.jsonl",
+                                "\n".join(json.dumps(dict(r), ensure_ascii=False, default=str) for r in rows))
+                if zipfile.ZipFile(tmp_path).testzip() is not None:
+                    os.remove(tmp_path)
+                    raise RuntimeError(f"ZIP 校验失败: {zip_path}")
+                os.replace(tmp_path, zip_path)
+                conn.execute(
+                    "INSERT OR REPLACE INTO archive_batches "
+                    "(archive_id,user_id,source_kind,source_ids,payload_sha256,zip_path,state,created_at,committed_at) "
+                    "VALUES (?,?,?,?,?,?,'candidate',?,NULL)",
+                    (archive_id, user_id, "raw_logs", sid, payload, zip_path, time.time()),
+                )
+                conn.commit()
+
+            # 事务只做删除与状态提交，压缩 I/O 不在事务内
+            placeholders = ",".join("?" * len(ids))
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    f"DELETE FROM raw_logs WHERE id IN ({placeholders}) AND user_id = ?", ids + [user_id]
+                )
+                if cur.rowcount != len(ids):
+                    raise RuntimeError(f"删除行数不符: {cur.rowcount}/{len(ids)}")
+                conn.execute(
+                    "UPDATE archive_batches SET state='committed', committed_at=? WHERE archive_id=?",
+                    (time.time(), archive_id),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            logger.info(f"[Cyrene Memory] 归档完成 user={user_id} 条数={len(ids)} 状态=committed")
+            return "committed"
+        finally:
+            conn.close()
 
     def get_archives(self):
         import os
@@ -526,6 +592,116 @@ class CyreneStorage:
                 (user_id, limit)
             ).fetchall()
             return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    # ---------- Reflection 批次状态机 ----------
+    REFLECTION_STALE_SECONDS = 600
+
+    def _ensure_reflection_table(self, conn):
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS reflection_batches (
+                batch_id     TEXT PRIMARY KEY,
+                user_id      TEXT NOT NULL,
+                raw_ids      TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                state        TEXT NOT NULL CHECK(state IN ('pending','writing','committed','failed')),
+                error        TEXT,
+                created_at   REAL NOT NULL,
+                updated_at   REAL NOT NULL
+            )
+        """)
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_reflection_hash "
+                     "ON reflection_batches(user_id, content_hash)")
+        conn.commit()
+
+    def claim_reflection(self, user_id: str, raw_rows: list):
+        """申请一次反思批次。返回 (batch_id, 状态)；状态为 claimed/busy/duplicate。"""
+        import time, uuid, hashlib, json
+        if not raw_rows:
+            return None, "empty"
+        ids = sorted(int(r["id"]) for r in raw_rows)
+        sid = ",".join(str(i) for i in ids)
+        chash = hashlib.sha256(
+            json.dumps([[int(r["id"]), r["role"], r["content"]] for r in raw_rows],
+                       ensure_ascii=False, sort_keys=True).encode()
+        ).hexdigest()
+        conn = self._conn()
+        try:
+            self._ensure_reflection_table(conn)
+            now = time.time()
+            # 清扫超时未收尾的批次，避免一次崩溃永久堵死该用户
+            conn.execute(
+                "UPDATE reflection_batches SET state='failed', error='stale', updated_at=? "
+                "WHERE user_id=? AND state IN ('pending','writing') AND updated_at < ?",
+                (now, user_id, now - self.REFLECTION_STALE_SECONDS),
+            )
+            row = conn.execute(
+                "SELECT batch_id, state, content_hash FROM reflection_batches "
+                "WHERE user_id=? AND state IN ('pending','writing') ORDER BY updated_at DESC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+            if row:
+                conn.commit()
+                return None, "busy"
+            dup = conn.execute(
+                "SELECT state FROM reflection_batches WHERE user_id=? AND content_hash=?",
+                (user_id, chash),
+            ).fetchone()
+            if dup and dup[0] == "committed":
+                conn.commit()
+                return None, "duplicate"
+            batch_id = str(uuid.uuid4())
+            conn.execute(
+                "INSERT OR REPLACE INTO reflection_batches "
+                "(batch_id,user_id,raw_ids,content_hash,state,error,created_at,updated_at) "
+                "VALUES (?,?,?,?,'pending',NULL,?,?)",
+                (batch_id, user_id, sid, chash, now, now),
+            )
+            conn.commit()
+            return batch_id, "claimed"
+        finally:
+            conn.close()
+
+    def set_reflection_state(self, batch_id: str, state: str, error: str | None = None):
+        import time
+        conn = self._conn()
+        try:
+            self._ensure_reflection_table(conn)
+            conn.execute(
+                "UPDATE reflection_batches SET state=?, error=?, updated_at=? WHERE batch_id=?",
+                (state, error, time.time(), batch_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def commit_reflection(self, batch_id: str, raw_ids: list, user_id: str):
+        """把「原料标记已反思」与「批次置 committed」放进同一个事务。"""
+        import time
+        if not raw_ids:
+            return False
+        conn = self._conn()
+        try:
+            self._ensure_reflection_table(conn)
+            placeholders = ",".join("?" * len(raw_ids))
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    f"UPDATE raw_logs SET is_reflected = 1 "
+                    f"WHERE id IN ({placeholders}) AND user_id = ?", list(raw_ids) + [user_id]
+                )
+                if cur.rowcount != len(raw_ids):
+                    raise RuntimeError(f"标记行数不符: {cur.rowcount}/{len(raw_ids)}")
+                conn.execute(
+                    "UPDATE reflection_batches SET state='committed', updated_at=?, error=NULL "
+                    "WHERE batch_id=?", (time.time(), batch_id)
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            return True
         finally:
             conn.close()
 
