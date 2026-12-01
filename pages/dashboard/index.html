@@ -271,7 +271,7 @@ document.body.addEventListener("click", async (e) => {
       const newVal = input.value;
       if (newVal !== oldVal) {
         try {
-          const res = await apiGet("page/l0_update", { id: Number(id), value: newVal });
+          const res = await apiPost("page/l0_update", { id: Number(id), value: newVal });
           if (res.ok) {
             td.innerText = res.value;
             btnEdit.dataset.val = res.value;
@@ -304,7 +304,7 @@ document.body.addEventListener("click", async (e) => {
     btnSimp.innerText = "...";
     btnSimp.disabled = true;
     try {
-      const res = await apiGet("page/l0_simplify", { id: Number(id), value: oldVal });
+      const res = await apiPost("page/l0_simplify", { id: Number(id), value: oldVal });
       if (res.ok) {
         document.getElementById("val-" + id).innerText = res.value;
         btnSimp.dataset.val = res.value;
@@ -326,7 +326,7 @@ document.body.addEventListener("click", async (e) => {
     btnSum.innerText = "翻找中...";
     btnSum.disabled = true;
     try {
-      const res = await apiGet("page/l0_summarize", { id: Number(id), category: cat, key: key, value: oldVal });
+      const res = await apiPost("page/l0_summarize", { id: Number(id), category: cat, key: key, value: oldVal });
       if (res.ok) {
         document.getElementById("val-" + id).innerText = res.value;
         btnSum.dataset.val = res.value;
@@ -348,7 +348,7 @@ document.body.addEventListener("click", async (e) => {
     btnMove.innerText = "移动中...";
     btnMove.disabled = true;
     try {
-      const res = await apiGet("page/l0_move", { id: Number(id), target: target });
+      const res = await apiPost("page/l0_move", { id: Number(id), target: target });
       if (res.ok) {
         showToast("📦 已移入 " + target.toUpperCase());
         loadL0();
@@ -376,7 +376,7 @@ document.body.addEventListener("click", async (e) => {
     btnDel.innerText = "...";
     btnDel.disabled = true;
     try {
-      const res = await apiGet(`page/${kind}_delete`, { id: Number(id) });
+      const res = await apiPost(`page/${kind}_delete`, { id: Number(id) });
       showToast("🗑️ 已删除");
       if (kind === "l0") loadL0();
       else if (kind === "l1") loadL1();
