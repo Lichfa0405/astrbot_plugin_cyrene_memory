@@ -48,6 +48,11 @@
         "default": true,
         "description": "注入 L0 画像"
       },
+      "inject_l1": {
+        "type": "bool",
+        "default": true,
+        "description": "注入 L1 工作记忆"
+      },
       "inject_l2": {
         "type": "bool",
         "default": true,

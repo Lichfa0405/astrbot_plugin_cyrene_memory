@@ -10,6 +10,10 @@ except ImportError:
 
 DB_PATH = "/root/astrbot-data/data/plugin_data/astrbot_plugin_cyrene_memory/cyrene_memory.db"
 
+# 结构版本号：任何 CREATE / ALTER / 索引变更都必须 +1，并同步写进 CHANGELOG.md。
+# 库里的 meta.schema_version 只由迁移脚本改写，代码启动只做比对与告警，不自动追平。
+SCHEMA_VERSION = 2
+
 
 class CyreneStorage:
     def __init__(self, db_path: str = DB_PATH):
@@ -71,6 +75,43 @@ class CyreneStorage:
                     is_reflected INTEGER DEFAULT 0
                 )
             """)
+            # Event Stream 事件流（第二层：证据可回溯，只追加不修改；勿与 l2_events 混淆）
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS event_stream (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session TEXT,
+                    user_id TEXT,
+                    kind TEXT DEFAULT 'chat',
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    sha256 TEXT,
+                    ref TEXT,
+                    source TEXT DEFAULT 'live',
+                    created_at REAL NOT NULL
+                )
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_event_stream_session ON event_stream(session, id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_event_stream_time ON event_stream(created_at)")
+
+            # 第三层 · 确定性抽取产出：带符号的专名（路径/端口/网址/命令/报错…）
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS auto_facts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    surface TEXT,
+                    session TEXT,
+                    user_id TEXT,
+                    role TEXT,
+                    event_id INTEGER,
+                    hits INTEGER DEFAULT 1,
+                    first_seen REAL NOT NULL,
+                    last_seen REAL NOT NULL,
+                    UNIQUE(kind, value)
+                )
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_auto_facts_kind ON auto_facts(kind, last_seen)")
+
             # Tasks 任务看板
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS tasks (
@@ -110,6 +151,27 @@ class CyreneStorage:
                         logger.info(f"[Cyrene Memory] P3 迁移: {_tbl}.{_col} 已新增")
                     except sqlite3.OperationalError:
                         pass
+            # schema 版本表（v2 新增）
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                )
+            """)
+            _row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+            if _row is None:
+                conn.execute("INSERT INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
+                logger.info(f"[Cyrene Memory] schema 版本初始化 v{SCHEMA_VERSION}")
+            else:
+                try:
+                    _db_ver = int(_row["value"])
+                except (TypeError, ValueError):
+                    _db_ver = -1
+                if _db_ver != SCHEMA_VERSION:
+                    logger.warning(
+                        f"[Cyrene Memory] schema 版本不一致: 库 v{_db_ver} / 代码 v{SCHEMA_VERSION}，"
+                        f"请跑迁移脚本，勿直接改 meta"
+                    )
             conn.commit()
             logger.info("[Cyrene Memory] 数据库表结构初始化/检查完成。")
         except Exception as e:
@@ -118,8 +180,13 @@ class CyreneStorage:
             conn.close()
 
     def _conn(self):
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout = 10000")
+            conn.execute("PRAGMA journal_mode = WAL")
+        except sqlite3.Error:
+            pass
         return conn
 
     # ---------- L0 ----------
@@ -153,6 +220,98 @@ class CyreneStorage:
                     "SELECT * FROM l0_profile ORDER BY updated_at DESC"
                 ).fetchall()
             return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    # ---------- 事件流（第二层：证据可回溯） ----------
+    def append_event(self, role: str, content: str, session: str = "", user_id: str = "",
+                     kind: str = "chat", ref: str = None, source: str = "live",
+                     created_at: float = None) -> int:
+        """只追加一条事件。同一轮对话的 user / assistant 依次写入，id 即全局序号。"""
+        import hashlib
+        now = created_at if created_at is not None else time.time()
+        digest = hashlib.sha256(content.encode("utf-8", "ignore")).hexdigest()
+        conn = self._conn()
+        try:
+            cur = conn.execute(
+                "INSERT INTO event_stream (session, user_id, kind, role, content, sha256, ref, source, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (session or "", user_id or "", kind, role, content, digest, ref, source, now)
+            )
+            conn.commit()
+            return cur.lastrowid
+        finally:
+            conn.close()
+
+    def add_auto_fact(self, kind: str, value: str, surface: str = "", session: str = "",
+                      user_id: str = "", role: str = "", event_id: int = None) -> None:
+        """写入一条确定性抽取结果；同 (kind, value) 只累加次数与时间。"""
+        now = time.time()
+        conn = self._conn()
+        try:
+            conn.execute(
+                "INSERT INTO auto_facts (kind, value, surface, session, user_id, role, event_id,"
+                " hits, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)"
+                " ON CONFLICT(kind, value) DO UPDATE SET"
+                " hits = hits + 1, last_seen = excluded.last_seen,"
+                " surface = CASE WHEN excluded.surface != '' THEN excluded.surface ELSE surface END,"
+                " session = CASE WHEN excluded.session != '' THEN excluded.session ELSE session END,"
+                " event_id = CASE WHEN excluded.event_id IS NOT NULL THEN excluded.event_id ELSE event_id END",
+                (kind, value, surface or "", session or "", user_id or "", role or "", event_id, now, now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def get_auto_facts(self, kind: str = None, limit: int = 50, order_by: str = "hits"):
+        """按类型取抽取结果，供注入与巡检查看。"""
+        conn = self._conn()
+        try:
+            order = "last_seen" if order_by == "recent" else "hits"
+            sql = "SELECT kind, value, surface, hits, last_seen, event_id FROM auto_facts"
+            args = []
+            if kind:
+                sql += " WHERE kind = ?"
+                args.append(kind)
+            sql += f" ORDER BY {order} DESC LIMIT ?"
+            args.append(limit)
+            return [dict(r) for r in conn.execute(sql, args).fetchall()]
+        finally:
+            conn.close()
+
+    def count_auto_facts(self):
+        conn = self._conn()
+        try:
+            rows = conn.execute(
+                "SELECT kind, COUNT(*) c FROM auto_facts GROUP BY kind ORDER BY c DESC"
+            ).fetchall()
+            return {r["kind"]: r["c"] for r in rows}
+        finally:
+            conn.close()
+
+    def get_events(self, session: str = None, limit: int = 50, before_id: int = None):
+        """按会话倒序取事件，供复原与校验用。"""
+        conn = self._conn()
+        try:
+            sql = "SELECT * FROM event_stream WHERE 1=1"
+            args = []
+            if session:
+                sql += " AND session = ?"
+                args.append(session)
+            if before_id:
+                sql += " AND id < ?"
+                args.append(before_id)
+            sql += " ORDER BY id DESC LIMIT ?"
+            args.append(limit)
+            rows = conn.execute(sql, tuple(args)).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def count_events(self) -> int:
+        conn = self._conn()
+        try:
+            return conn.execute("SELECT COUNT(*) FROM event_stream").fetchone()[0]
         finally:
             conn.close()
 

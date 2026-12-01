@@ -1,5 +1,7 @@
 import time
 import sqlite3
+import json
+import os
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -9,6 +11,7 @@ from astrbot.api.star import Context, Star, register
 from .data_reader import LivingMemoryReader
 from .storage import CyreneStorage
 from .embedding_engine import EmbeddingEngine, vector_to_blob, blob_to_vector, cosine_similarity
+from .recall import recall as recall_evidence
 from .page_api import CyrenePageApi
 
 
@@ -24,12 +27,13 @@ class CyreneMemoryPlugin(Star):
         inj = config.get("memory_injection", {})
         self.inject_enabled = inj.get("enabled", True)
         self.inject_l0 = inj.get("inject_l0", True)
+        self.inject_l1 = inj.get("inject_l1", True)
         self.inject_l2 = inj.get("inject_l2", True)
         self.inject_lm = inj.get("inject_livingmemory", True)
         self.max_chars = inj.get("max_chars", 1200)
+        self.inject_recall = inj.get("inject_recall", True)
         logger.info(f"[Cyrene Memory] 注入: enabled={self.inject_enabled} max_chars={self.max_chars}")
 
-        self._current_query = ""
         self.page_api = None
         if hasattr(self.context, "register_web_api"):
             try:
@@ -38,8 +42,6 @@ class CyreneMemoryPlugin(Star):
                 logger.info("[Cyrene Memory] 官方页面 API 已注册")
             except Exception as e:
                 logger.warning(f"[Cyrene Memory] 页面 API 注册失败: {e}")
-                self._current_query = ""
-        self.page_api = None
 
     # ---------- 记忆注入钩子 ----------
     @filter.on_llm_request()
@@ -52,8 +54,8 @@ class CyreneMemoryPlugin(Star):
         if not user_id:
             return
 
-        self._current_query = (event.message_str or "").strip()
-        block = await self._build_memory_block(user_id)
+        query = (event.message_str or "").strip()
+        block = await self._build_memory_block(user_id, query)
         if not block:
             return
 
@@ -129,57 +131,6 @@ class CyreneMemoryPlugin(Star):
             return 1.0
         return 0.30 + 0.70 * (0.5 ** (age_days / float(halflife_days)))
 
-    async def _rank_l0(self, rows, query: str):
-        """按与当前 query 的语义相关度给 L0 排序。
-
-        P1 改动：原来 L0 是按 rowid 顺序灌进去的，排在后面的条目永远见不到光。
-        现在改成按相关度浮现——与当前话题无关的偏好自然沉下去，
-        相关的那几条自己浮上来。无向量条给中位分，避免永久沉底。
-        """
-        if not rows or not query:
-            return rows
-        # 极短消息（"好""嗯""继续"）的向量基本是噪声，此时排序反而打乱记忆，退回原序
-        if len(query) < 4:
-            return rows
-        if not (getattr(self, 'embedder', None) and self.embedder.enabled):
-            return rows
-        try:
-            q_vec = await self.embedder.get_embedding(query)
-            if not q_vec:
-                return rows
-            embs = self.storage.get_all_embeddings('l0')
-            if not embs:
-                return rows
-            scored = []
-            _miss = 0
-            _err = None
-            for r in rows:
-                rid = r.get('id')
-                # 注意：get_all_embeddings 返回的 key 是整数 record_id，
-                # 这里必须两种类型都试，否则全部 miss、全部退化成兜底分
-                blob = embs.get(rid)
-                if blob is None and rid is not None:
-                    blob = embs.get(str(rid))
-                    if blob is None and str(rid).lstrip('-').isdigit():
-                        blob = embs.get(int(rid))
-                if blob is None:
-                    _miss += 1
-                    scored.append((r, 0.45))
-                    continue
-                try:
-                    sim = cosine_similarity(q_vec, blob_to_vector(blob))
-                except Exception as _e:
-                    _err = _err or f"{type(_e).__name__}: {_e}"
-                    sim = 0.45
-                scored.append((r, sim))
-            scored.sort(key=lambda x: x[1], reverse=True)
-            if scored:
-                logger.info(f"[Cyrene Memory] L0 相关度排序 top={scored[0][1]:.3f} min={scored[-1][1]:.3f} 共 {len(scored)} 条 | miss={_miss} qdim={len(q_vec)} embs={len(embs)} err={_err}")
-            return [r for r, _ in scored]
-        except Exception as e:
-            logger.warning(f"[Cyrene Memory] L0 相关度排序失败，退回原序: {e}")
-            return rows
-
     async def _recall_l2(self, user_id: str, query: str):
         """混合召回：关键词 + 向量语义"""
         import json, urllib.request
@@ -208,14 +159,15 @@ class CyreneMemoryPlugin(Star):
             except Exception as e:
                 logger.warning(f"[Cyrene Memory] 向量检索失败: {e}")
 
-        conn = sqlite3.connect(self.storage.db_path)
+        conn = self.storage._conn()
         conn.row_factory = sqlite3.Row
         try:
             rows = []
             # 如果向量命中了，优先返回
             if vec_hits:
                 ph = ','.join('?' * len(vec_hits))
-                rows = conn.execute(f"SELECT * FROM l2_events WHERE id IN ({ph})", vec_hits).fetchall()
+                rows = conn.execute(f"SELECT * FROM l2_events WHERE user_id = ? AND id IN ({ph})",
+                                [user_id] + list(vec_hits)).fetchall()
 
             # 如果向量没命中，回退到关键词逻辑
             if not rows:
@@ -307,7 +259,7 @@ class CyreneMemoryPlugin(Star):
             except Exception as e:
                 logger.warning(f"[Cyrene Memory] L1 向量检索失败: {e}")
 
-        conn = sqlite3.connect(self.storage.db_path)
+        conn = self.storage._conn()
         conn.row_factory = sqlite3.Row
         try:
             rows = []
@@ -428,7 +380,7 @@ class CyreneMemoryPlugin(Star):
             pass
         return False
 
-    async def _build_memory_block(self, user_id: str) -> str:
+    async def _build_memory_block(self, user_id: str, query: str = "") -> str:
         header = (
             "【系统注入的记忆上下文】\n"
             "以下内容是背景参考，帮助你知道对方是谁、在意什么。\n"
@@ -484,45 +436,79 @@ class CyreneMemoryPlugin(Star):
         if self.inject_l0:
             l0 = self.storage.get_l0(user_id)
             if l0:
-                ident = [r for r in l0 if r['category'] == 'identity']
+                ident = sorted(
+                    [r for r in l0 if r['category'] == 'identity'],
+                    key=lambda r: r['key']
+                )
                 if ident:
                     ls = ["### 关于他（恒定）"]
                     for r in ident:
                         ls.append(f"- {r['key']}: {r['value']}")
-                    kept = take(ls, 0.10)
+                    kept = take(ls, 0.08)
                     if len(kept) > 1:
                         parts.append("\n".join(kept))
                     ident_spill = ls[len(kept):]
 
                 floating = [r for r in l0 if r['category'] != 'identity']
                 if floating:
-                    ranked = await self._rank_l0(floating, self._current_query)
-                    ls = ["### 长期记忆（按与当前话题的相关度浮现）"]
+                    # 固定顺序注入：不参与相关度排序，保证每轮注入块逐字一致
+                    # → 保护 LLM 前缀缓存（DeepSeek cache hit 依赖完全一致的前缀）
+                    _cat_order = {'preference': 0, 'relationship': 1, 'environment': 2}
+                    ranked = sorted(
+                        floating,
+                        key=lambda r: (_cat_order.get(r['category'], 9), r['key'])
+                    )
+                    ls = ["### 长期记忆（恒定画像）"]
                     for r in ranked:
                         ls.append(f"- [{r['category']}] {r['key']}: {r['value']}")
-                    kept = take(ls, 0.38)
+                    kept = take(ls, 0.30)
                     if len(kept) > 1:
                         parts.append("\n".join(kept))
-                    l0_spill = ls[len(kept):]
+                    l0_spill = []  # 故意丢弃未进块的浮动条目：跨轮补齐会破坏前缀稳定性
 
         # 3.5 L1 工作记忆（12%，向量召回）——这部分原来 100% 只写不读
         if getattr(self, 'inject_l1', True):
             try:
-                l1 = await self._recall_l1(user_id, self._current_query, top=2)
+                l1 = await self._recall_l1(user_id, query, top=2)
                 if l1:
                     ls = ["### 工作记忆（最近在做的事）"]
                     for r in l1:
                         ls.append(f"- {r['key']}: {r['value']}")
-                    kept = take(ls, 0.12)
+                    kept = take(ls, 0.10)
                     if len(kept) > 1:
                         parts.append("\n".join(kept))
             except Exception as e:
                 logger.warning(f"[Cyrene Memory] L1 召回段失败: {e}")
 
 
-        # 4. L2 相关事件（20%，最多 3 条）
+        # 3.7 原文证据（召回融合，13%，最多 3 条）
+        # 这是第四层的落点：event_stream 原文与 auto_facts 专名第一次真正进入注入。
+        if getattr(self, 'inject_recall', True) and query:
+            try:
+                qvec = None
+                if getattr(self, 'embedder', None) and getattr(self.embedder, 'enabled', False):
+                    try:
+                        qvec = await self.embedder.get_embedding(query)
+                    except Exception as e:
+                        logger.warning(f"[Cyrene Memory] 召回段取查询向量失败，退化为纯关键词: {e}")
+                hits = recall_evidence(self.storage, user_id, query, limit=8, query_vector=qvec)
+                ev = [h for h in hits if h['source'] in ('event', 'fact')][:3]
+                if ev:
+                    ls = ["### 相关原文（召回证据）"]
+                    for h in ev:
+                        body = " ".join((h['text'] or "").split())
+                        ls.append(f"- [{h['ref']}] {body[:260]}")
+                    kept = take(ls, 0.13)
+                    if len(kept) > 1:
+                        parts.append("\n".join(kept))
+                        logger.info("[Cyrene Memory] 召回段命中 %d 条：%s",
+                                    len(ev), ", ".join(h['ref'] for h in ev))
+            except Exception as e:
+                logger.warning(f"[Cyrene Memory] 召回段失败: {e}")
+
+        # 4. L2 相关事件（14%，最多 3 条）
         if self.inject_l2:
-            l2 = await self._recall_l2(user_id, self._current_query)
+            l2 = await self._recall_l2(user_id, query)
             if l2:
                 ls = ["### L2 长期事件（相关）"]
                 for r in l2[:3]:
@@ -535,7 +521,7 @@ class CyreneMemoryPlugin(Star):
                             note = "他当时情绪不太好"
                     tag = f"（{note}）" if note else ""
                     ls.append(f"- {r['content']}{tag}")
-                kept = take(ls, 0.20)
+                kept = take(ls, 0.14)
                 if len(kept) > 1:
                     parts.append("\n".join(kept))
 
@@ -548,21 +534,26 @@ class CyreneMemoryPlugin(Star):
                     for m in memories:
                         tag = " [群聊]" if "global" in m["session_id"] else ""
                         ls.append(f"-{tag} {m['content']}")
-                    kept = take(ls, 0.07)
+                    kept = take(ls, 0.05)
                     if len(kept) > 1:
                         parts.append("\n".join(kept))
             except Exception as e:
                 logger.warning(f"[Cyrene Memory] 读取 LivingMemory 失败: {e}")
 
-        # 6. 余量回收：L0 未被选中的条目按相关度续填，避免预算空转
-        spill_all = ident_spill + l0_spill
+        # 6. 余量回收：严格限流 —— 最多 3 条、300 字符。
+        # 过去的「吃满预算」会让注入块每轮长度浮动，进而破坏前缀缓存，故收紧。
+        spill_all = (ident_spill + l0_spill)[:3]
         if spill_all and remaining[0] > 100:
-            extra = []
+            extra, cap = [], 300
             for ln in spill_all:
-                if len(ln) + 1 > remaining[0] - 40:
+                cost = len(ln) + 1
+                if cost > min(remaining[0] - 40, cap):
                     break
                 extra.append(ln)
-                remaining[0] -= len(ln) + 1
+                remaining[0] -= cost
+                cap -= cost
+                if cap <= 0:
+                    break
             if extra:
                 parts.append("### 长期记忆（补充）\n" + "\n".join(extra))
 
@@ -572,7 +563,10 @@ class CyreneMemoryPlugin(Star):
         body = "\n\n".join(parts)
         block = header + "\n" + body + "\n【记忆上下文结束】"
         if len(block) > self.max_chars:
-            block = block[: self.max_chars] + "\n【记忆上下文已截断】"
+            cut = block.rfind("\n", 0, self.max_chars)
+            if cut < self.max_chars * 0.6:
+                cut = self.max_chars
+            block = block[:cut] + "\n【记忆上下文已截断】"
         logger.info(f"[Cyrene Memory] 注入块 {len(block)}/{self.max_chars} 字符，剩余预算 {remaining[0]}")
         return block
 
@@ -656,10 +650,29 @@ class CyreneMemoryPlugin(Star):
             logger.info("[Cyrene Memory] 跳过系统唤醒轮次（来源=cron 或 命中唤醒标记），不写入反思原料")
             return
 
+        session = ""
+        try:
+            session = event.unified_msg_origin or ""
+        except Exception:
+            pass
+
         try:
             self.storage.append_raw_log(user_id, "user", user_text)
             if assistant_text:
                 self.storage.append_raw_log(user_id, "assistant", assistant_text)
+
+            # 第二层：事件流（只追加，供逐字复原）
+            try:
+                ev_uid = self.storage.append_event("user", user_text, session=session, user_id=user_id)
+                ev_aid = None
+                if assistant_text:
+                    ev_aid = self.storage.append_event("assistant", assistant_text, session=session, user_id=user_id)
+                # 第三层：确定性抽取（零模型调用，当轮落库）
+                self._extract_facts(user_text, "user", session, user_id, ev_uid)
+                if assistant_text:
+                    self._extract_facts(assistant_text, "assistant", session, user_id, ev_aid)
+            except Exception as ev_err:
+                logger.warning(f"[Cyrene Memory] 事件流写入失败: {ev_err}")
             
             # 检查是否需要触发后台反思
             refl_cfg = self.config.get("reflection", {})
@@ -672,17 +685,159 @@ class CyreneMemoryPlugin(Star):
         except Exception as e:
             logger.warning(f"[Cyrene Memory] L1 写入或反思触发失败: {e}")
 
+    # ---------- 第三层：确定性抽取 ----------
+    def _extract_facts(self, text: str, role: str, session: str, user_id: str, event_id: int):
+        """正则抓带符号的专名，当轮落库；失败只告警，绝不影响主流程。"""
+        if not text:
+            return
+        try:
+            from .extractor import extract
+            facts = extract(text)
+            for kind, value, surface in facts:
+                self.storage.add_auto_fact(
+                    kind, value, surface=surface, session=session,
+                    user_id=user_id, role=role, event_id=event_id,
+                )
+        except Exception as e:
+            logger.warning(f"[Cyrene Memory] 确定性抽取失败: {e}")
+
+    # ---------- 第二层：工具调用入事件流（摘要入库，原文落文件） ----------
+    TOOL_EVIDENCE_RETENTION_DAYS = 30
+
+    def _tool_evidence_dir(self):
+        base = os.path.join(os.path.dirname(self.storage.db_path), "tool_evidence")
+        path = os.path.join(base, time.strftime("%Y%m%d"))
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def _cleanup_tool_evidence(self, force: bool = False) -> int:
+        """按日期目录清理工具原文，保留 30 天；每小时最多检查一次。"""
+        now = time.time()
+        if not force and now - getattr(self, "_last_evidence_cleanup", 0) < 3600:
+            return 0
+        self._last_evidence_cleanup = now
+        base = os.path.join(os.path.dirname(self.storage.db_path), "tool_evidence")
+        if not os.path.isdir(base):
+            return 0
+        cutoff = time.strftime(
+            "%Y%m%d", time.localtime(now - self.TOOL_EVIDENCE_RETENTION_DAYS * 86400)
+        )
+        removed = 0
+        for name in os.listdir(base):
+            path = os.path.join(base, name)
+            if not (os.path.isdir(path) and len(name) == 8 and name.isdigit()):
+                continue
+            if name < cutoff:
+                try:
+                    import shutil
+                    shutil.rmtree(path)
+                    removed += 1
+                except Exception as e:
+                    logger.warning(f"[Cyrene Memory] 清理工具原文失败 {name}: {e}")
+        if removed:
+            logger.info(
+                f"[Cyrene Memory] 已清理 {removed} 个过期工具原文目录"
+                f"（保留 {self.TOOL_EVIDENCE_RETENTION_DAYS} 天）"
+            )
+        return removed
+
+    def _dump_tool_raw(self, tool_name: str, raw: str) -> str:
+        """把工具输出原文写到文件，返回路径指针。"""
+        try:
+            self._cleanup_tool_evidence()
+            fname = f"{int(time.time() * 1000)}_{str(tool_name)[:40]}.txt"
+            fp = os.path.join(self._tool_evidence_dir(), fname)
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write(raw[:200000])
+            return fp
+        except Exception as e:
+            logger.warning(f"[Cyrene Memory] 工具原文落盘失败: {e}")
+            return ""
+
+    @filter.on_llm_tool_respond()
+    async def on_tool_respond(self, event: AstrMessageEvent, tool, tool_args, tool_result):
+        """每次工具调用结束后记一条事件：库里只放摘要，原文单独落文件。"""
+        if not self.inject_enabled:
+            return
+        try:
+            if not self._is_private_chat(event):
+                return
+            if self._is_cron_event(event):
+                return
+
+            user_id = event.get_sender_id() or ""
+            session = ""
+            try:
+                session = event.unified_msg_origin or ""
+            except Exception:
+                pass
+
+            name = str(getattr(tool, "name", None) or getattr(tool, "func_name", None) or "tool")
+            try:
+                args_txt = json.dumps(tool_args, ensure_ascii=False) if tool_args else ""
+            except Exception:
+                args_txt = str(tool_args)
+            args_txt = args_txt[:300]
+
+            raw_parts = []
+            if tool_result is not None:
+                content = getattr(tool_result, "content", None)
+                if isinstance(content, list):
+                    for c in content:
+                        t = getattr(c, "text", None)
+                        raw_parts.append(t if isinstance(t, str) else str(c))
+                elif content:
+                    raw_parts.append(str(content))
+            raw = "\n".join(raw_parts)
+
+            head = raw.strip().replace("\n", " ")[:80]
+            ref = self._dump_tool_raw(name, raw) if raw else ""
+            summary = f"[工具] {name} 参数={args_txt} 输出={len(raw)}字 首行={head}"
+            self.storage.append_event(
+                "tool", summary, session=session, user_id=user_id, kind="tool", ref=ref
+            )
+        except Exception as e:
+            logger.warning(f"[Cyrene Memory] 工具事件写入失败: {e}")
+
     @filter.command("cyrene_inject_preview")
     async def cyrene_inject_preview(self, event: AstrMessageEvent):
         """预览当前会注入的记忆块"""
         user_id = event.get_sender_id()
-        self._current_query = (event.message_str or "").strip()
-        block = await self._build_memory_block(user_id)
+        query = (event.message_str or "").strip()
+        block = await self._build_memory_block(user_id, query)
         if not block:
             yield event.plain_result("当前无可注入内容。")
             return
         yield event.plain_result(block)
 
+
+    @filter.command("cyrene_facts")
+    async def cyrene_facts(self, event: AstrMessageEvent, kind: str = ""):
+        """查看确定性抽取出来的专名（路径/端口/网址/命令/报错/文件/编号）"""
+        from .extractor import KIND_LABELS
+        kind = (kind or "").strip()
+        if kind in KIND_LABELS:
+            items = self.storage.get_auto_facts(kind=kind, limit=15)
+            if not items:
+                yield event.plain_result(f"还没有「{KIND_LABELS[kind]}」类的抽取结果。")
+                return
+            lines = [f"「{KIND_LABELS[kind]}」出现最多的 15 条"]
+            for it in items:
+                lines.append(f"· {it['value']} — {it['hits']} 次")
+            yield event.plain_result("\n".join(lines))
+            return
+        counts = self.storage.count_auto_facts()
+        total = sum(counts.values())
+        if not total:
+            yield event.plain_result("事件流里还没抽到任何专名。")
+            return
+        lines = [f"确定性抽取库共 {total} 条去重事实"]
+        for k, n in counts.items():
+            lines.append(f"· {KIND_LABELS.get(k, k)} — {n}")
+        lines.append("")
+        lines.append("看某一类：/cyrene_facts 加类型名")
+        lines.append("path 路径 · url 网址 · ip · port 端口 · error 报错 · cmd 命令 · file 文件 · id 编号")
+        yield event.plain_result("\n".join(lines))
 
     @filter.llm_tool(name="cyrene_update_profile")
     async def cyrene_update_profile(self, event: AstrMessageEvent,
@@ -744,7 +899,7 @@ class CyreneMemoryPlugin(Star):
         """清空当前用户的 L0 画像（仅用于调试）"""
         user_id = event.get_sender_id()
         import sqlite3
-        conn = sqlite3.connect(self.storage.db_path)
+        conn = self.storage._conn()
         try:
             conn.execute("DELETE FROM l0_profile WHERE user_id = ?", (user_id,))
             conn.commit()
@@ -771,7 +926,7 @@ class CyreneMemoryPlugin(Star):
         """清空当前用户的 L1（调试用）"""
         import sqlite3
         user_id = event.get_sender_id()
-        conn = sqlite3.connect(self.storage.db_path)
+        conn = self.storage._conn()
         try:
             n = conn.execute("DELETE FROM l1_working WHERE user_id = ?", (user_id,)).rowcount
             conn.commit()
@@ -795,7 +950,7 @@ class CyreneMemoryPlugin(Star):
         vec = precomputed_vec or await self.embedder.get_embedding(content)
         if not vec:
             return None
-        conn = sqlite3.connect(self.storage.db_path)
+        conn = self.storage._conn()
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute("""
@@ -831,7 +986,7 @@ class CyreneMemoryPlugin(Star):
             return None
         if not vec:
             return None
-        conn = sqlite3.connect(self.storage.db_path)
+        conn = self.storage._conn()
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute("""
@@ -914,7 +1069,7 @@ class CyreneMemoryPlugin(Star):
         """清空当前用户的 L2（调试用）"""
         import sqlite3
         user_id = event.get_sender_id()
-        conn = sqlite3.connect(self.storage.db_path)
+        conn = self.storage._conn()
         try:
             n = conn.execute("DELETE FROM l2_events WHERE user_id = ?", (user_id,)).rowcount
             conn.commit()
@@ -1116,7 +1271,7 @@ l0 最多 2 条，默认 0 条。l2 最多 3 条，默认 0 条。value 控制�
             
             # 归档清理逻辑
             import sqlite3, json, os, zipfile, time
-            conn = sqlite3.connect(self.storage.db_path)
+            conn = self.storage._conn()
             conn.row_factory = sqlite3.Row
             try:
                 # l1_working 表没有 is_reflected 列（只有 id/user_id/key/value/updated_at），
@@ -1124,9 +1279,13 @@ l0 最多 2 条，默认 0 条。l2 最多 3 条，默认 0 条。value 控制�
                 # 超过 7 天未更新、且已跌出最近 50 条的条目才切片打包。
                 cutoff = time.time() - 7 * 86400
                 rows = conn.execute("""
-                    SELECT * FROM l1_working 
-                    WHERE updated_at < ?
-                    AND id NOT IN (SELECT id FROM l1_working ORDER BY updated_at DESC LIMIT 50)
+                    SELECT * FROM l1_working AS t
+                    WHERE t.updated_at < ?
+                    AND t.id NOT IN (
+                        SELECT x.id FROM l1_working AS x
+                        WHERE x.user_id = t.user_id
+                        ORDER BY x.updated_at DESC LIMIT 50
+                    )
                 """, (cutoff,)).fetchall()
                 
                 if rows:
@@ -1147,6 +1306,7 @@ l0 最多 2 条，默认 0 条。l2 最多 3 条，默认 0 条。value 控制�
                     
                     ids_to_delete = [str(r["id"]) for r in rows]
                     conn.execute(f"DELETE FROM l1_working WHERE id IN ({','.join(ids_to_delete)})")
+                    conn.execute(f"DELETE FROM embeddings WHERE record_type='l1' AND record_id IN ({','.join(ids_to_delete)})")
                     conn.commit()
                     logger.info(f"[Cyrene Memory] 已归档并清理 {len(rows)} 条 L1 数据至 {zip_path}")
             except Exception as e:
@@ -1210,6 +1370,99 @@ l0 最多 2 条，默认 0 条。l2 最多 3 条，默认 0 条。value 控制�
         logger.error("[Cyrene Memory] 所有候选模型均失败，本次反思跳过")
         return ""
 
+
+    # ---------- 按需检索：执行过程中主动回查 ----------
+    @filter.llm_tool(name="cyrene_search")
+    async def cyrene_search(self, event: AstrMessageEvent, query: str,
+                            scope: str = "all", top: int = 5):
+        '''在执行过程中主动检索记忆（工作记忆 + 长期事件）。
+
+        记忆块只在本轮开场注入一次，长任务跑到中途、需要回忆之前定过的路径/结论/待办时，用本工具回查。
+
+        Args:
+            query (string): 检索关键词，如 "openlist 挂载"、"压缩参数"
+            scope (string): all / l1（工作记忆）/ l2（长期事件），默认 all
+            top (int): 返回条数，1-8，默认 5
+        '''
+        user_id = event.get_sender_id()
+        q = (query or "").strip()
+        if not user_id or not q:
+            yield "检索词为空，未查询。"
+            return
+        try:
+            top = max(1, min(int(top or 5), 8))
+        except Exception:
+            top = 5
+        scope = (scope or "all").lower()
+        parts = []
+        try:
+            if scope in ("all", "l1", "working"):
+                l1 = await self._recall_l1(user_id, q, top=top)
+                if l1:
+                    parts.append("【工作记忆】\n" + "\n".join(
+                        f"· {d.get('key')} → {str(d.get('value'))[:200]}" for d in l1))
+            if scope in ("all", "l2", "event"):
+                l2 = await self._recall_l2(user_id, q)
+                if l2:
+                    parts.append("【长期事件】\n" + "\n".join(
+                        f"· {str(d.get('content'))[:180]}" for d in l2[:top]))
+        except Exception as e:
+            logger.warning(f"[Cyrene Memory] 检索工具失败: {e}")
+            yield f"检索出错：{e}"
+            return
+        if not parts:
+            yield f"没有找到与「{q}」相关的记忆。"
+            return
+        yield (f"【记忆检索 · {q}】\n" + "\n\n".join(parts))[:1600]
+
+    @filter.llm_tool(name="cyrene_get")
+    async def cyrene_get(self, event: AstrMessageEvent, key: str):
+        '''按名称读取一条记忆的完整内容（先常驻画像，再工作记忆，最后长期事件）。
+
+        取路径、端口、接口、配置项这类常量时用它，比 cyrene_search 更省。支持模糊匹配。
+
+        Args:
+            key (string): 键名或其中一段，如 "端口"、"Cyrene Web 访问地址"
+        '''
+        user_id = event.get_sender_id()
+        k = (key or "").strip()
+        if not user_id or not k:
+            yield "键名为空，未查询。"
+            return
+        like = f"%{k}%"
+        conn = self.storage._conn()
+        conn.row_factory = sqlite3.Row
+        try:
+            rows0 = conn.execute(
+                "SELECT category, key, value FROM l0_profile WHERE user_id=? AND key LIKE ? LIMIT 3",
+                (user_id, like)).fetchall()
+            rows1 = conn.execute(
+                "SELECT key, value FROM l1_working WHERE user_id=? AND key LIKE ? "
+                "ORDER BY (key = ?) DESC, last_used_at DESC LIMIT 5",
+                (user_id, like, k)).fetchall()
+            rows2 = conn.execute(
+                "SELECT content FROM l2_events WHERE user_id=? AND content LIKE ? "
+                "ORDER BY importance DESC LIMIT 2",
+                (user_id, like)).fetchall()
+        except Exception as e:
+            logger.warning(f"[Cyrene Memory] 精确读取失败: {e}")
+            yield f"读取出错：{e}"
+            return
+        finally:
+            conn.close()
+
+        parts = []
+        for r in rows0:
+            parts.append(f"[常驻/{r['category']}] {r['key']}：{str(r['value'])[:400]}")
+        for r in rows1:
+            parts.append(f"[工作] {r['key']}：{str(r['value'])[:400]}")
+        for r in rows2:
+            parts.append(f"[事件] {str(r['content'])[:150]}")
+        if not parts:
+            yield f"没找到键名含「{k}」的记忆。可以换用 cyrene_search 做语义检索。"
+            return
+        logger.info(f"[Cyrene Memory] cyrene_get 命中 {len(parts)} 条: {k}")
+        yield (f"【{k}】\n" + "\n".join(parts))[:1500]
 
     @filter.llm_tool(name="cyrene_update_task")
     async def cyrene_update_task(self, event: AstrMessageEvent, 
