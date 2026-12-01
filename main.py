@@ -30,7 +30,7 @@ class CyreneMemoryPlugin(Star):
         self.inject_l1 = inj.get("inject_l1", True)
         self.inject_l2 = inj.get("inject_l2", True)
         self.inject_lm = inj.get("inject_livingmemory", True)
-        self.max_chars = inj.get("max_chars", 1200)
+        self.max_chars = inj.get("max_chars", 3500)
         self.inject_recall = inj.get("inject_recall", True)
         logger.info(f"[Cyrene Memory] 注入: enabled={self.inject_enabled} max_chars={self.max_chars}")
 
@@ -582,7 +582,7 @@ class CyreneMemoryPlugin(Star):
             f"别名数: {len(self.reader.aliases)}\n"
             f"群聊模式: {self.reader.group_pattern}\n"
             f"注入启用: {inj.get('enabled', True)}\n"
-            f"注入上限: {inj.get('max_chars', 1200)} 字符"
+            f"注入上限: {inj.get('max_chars', 3500)} 字符"
         )
 
     @filter.command("cyrene_recall")
