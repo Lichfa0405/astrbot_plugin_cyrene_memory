@@ -32,7 +32,9 @@ def resolve_db_path(db_path: str | None = None) -> str:
         return DB_PATH
 
 # 结构版本号：任何 CREATE / ALTER / 索引变更都必须 +1，并同步写进 CHANGELOG.md。
-# 库里的 meta.schema_version 只由迁移脚本改写，代码启动只做比对与告警，不自动追平。
+# 启动时：建表与索引一律 IF NOT EXISTS（幂等）；列级 ALTER 只当作「向前迁移」，
+# 仅在库版本低于代码版本时执行；库版本高于代码版本时一律不动结构，只告警。
+# 代码永不改写已有的 meta.schema_version——升版号由迁移脚本负责。
 SCHEMA_VERSION = 2
 
 
@@ -46,6 +48,23 @@ class CyreneStorage:
     def _init_db(self):
         conn = self._conn()
         try:
+            # 先建 meta 并读出库版本，作为后面列级迁移的闸门
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                )
+            """)
+            _row0 = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+            _db_ver = -1 if _row0 is None else int(_row0["value"] or -1)
+            _fresh = _row0 is None
+            _can_migrate = _fresh or _db_ver < SCHEMA_VERSION
+            if _db_ver > SCHEMA_VERSION:
+                logger.warning(
+                    f"[Cyrene Memory] 库结构 v{_db_ver} 比代码 v{SCHEMA_VERSION} 新，"
+                    f"本次不做任何结构改动"
+                )
+
             # L0 画像
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS l0_profile (
@@ -165,35 +184,25 @@ class CyreneStorage:
                 )
             """)
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_emb_record ON embeddings(record_id, record_type)")
-            # P3：久不用渐淡 —— 给 L1/L2 加"使用痕迹"字段（幂等，已存在则静默跳过）
-            for _tbl in ("l1_working", "l2_events"):
-                for _col, _ddl in (("last_used_at", "REAL"), ("use_count", "INTEGER DEFAULT 0")):
-                    try:
-                        conn.execute(f"ALTER TABLE {_tbl} ADD COLUMN {_col} {_ddl}")
-                        logger.info(f"[Cyrene Memory] P3 迁移: {_tbl}.{_col} 已新增")
-                    except sqlite3.OperationalError:
-                        pass
-            # schema 版本表（v2 新增）
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS meta (
-                    key TEXT PRIMARY KEY,
-                    value TEXT
-                )
-            """)
-            _row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-            if _row is None:
+            # P3：久不用渐淡 —— 给 L1/L2 加"使用痕迹"字段
+            # 只在库版本低于代码版本（或全新库）时执行；已存在则静默跳过
+            if _can_migrate:
+                for _tbl in ("l1_working", "l2_events"):
+                    for _col, _ddl in (("last_used_at", "REAL"), ("use_count", "INTEGER DEFAULT 0")):
+                        try:
+                            conn.execute(f"ALTER TABLE {_tbl} ADD COLUMN {_col} {_ddl}")
+                            logger.info(f"[Cyrene Memory] P3 迁移: {_tbl}.{_col} 已新增")
+                        except sqlite3.OperationalError:
+                            pass
+            # schema 版本：只在全新库写入一次，之后只比对不追平
+            if _fresh:
                 conn.execute("INSERT INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
                 logger.info(f"[Cyrene Memory] schema 版本初始化 v{SCHEMA_VERSION}")
-            else:
-                try:
-                    _db_ver = int(_row["value"])
-                except (TypeError, ValueError):
-                    _db_ver = -1
-                if _db_ver != SCHEMA_VERSION:
-                    logger.warning(
-                        f"[Cyrene Memory] schema 版本不一致: 库 v{_db_ver} / 代码 v{SCHEMA_VERSION}，"
-                        f"请跑迁移脚本，勿直接改 meta"
-                    )
+            elif _db_ver != SCHEMA_VERSION:
+                logger.warning(
+                    f"[Cyrene Memory] schema 版本不一致: 库 v{_db_ver} / 代码 v{SCHEMA_VERSION}，"
+                    f"请跑迁移脚本，勿直接改 meta"
+                )
             conn.commit()
             logger.info("[Cyrene Memory] 数据库表结构初始化/检查完成。")
         except Exception as e:
