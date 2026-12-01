@@ -23,6 +23,16 @@ RRF_K = 60
 VEC_MIN_SIM = 0.5      # 原文向量最低相似度（低于此不入池）
 
 
+def _like(text: str) -> str:
+    """把外部文本转成 LIKE 参数：转义通配符，配 ESCAPE '\\' 使用。
+
+    与 data_reader._like 同一口径：% 和 _ 一律按字面处理，
+    避免「100%」把「1000」也捞上来。
+    """
+    raw = str(text).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{raw}%"
+
+
 def _cos(a, b):
     if len(a) != len(b):
         return 0.0
@@ -118,8 +128,8 @@ def _too_weak(conn, query: str, syms, names, zhs) -> bool:
         return True
     for t in zhs:
         df = conn.execute(
-            "SELECT COUNT(*) FROM event_stream WHERE kind='chat' AND content LIKE ?",
-            (f"%{t}%",)
+            "SELECT COUNT(*) FROM event_stream WHERE kind='chat' AND content LIKE ? ESCAPE '\\'",
+            (_like(t),)
         ).fetchone()[0]
         if df <= 200:          # 至少命中一个不那么烂大街的词
             return False
@@ -158,8 +168,8 @@ def recall(storage, user_id: str, query: str, limit: int = 12, budget_chars: int
 
         # ---------- 专名路 A：auto_facts 命中 ----------
         if syms:
-            ph = " OR ".join(["value LIKE ?"] * len(syms))
-            args = [f"%{s}%" for s in syms]
+            ph = " OR ".join(["value LIKE ? ESCAPE '\\'"] * len(syms))
+            args = [_like(s) for s in syms]
             for r in conn.execute(
                 f"SELECT kind, value, surface, event_id, hits FROM auto_facts WHERE user_id=? AND ({ph})"
                 f" ORDER BY hits DESC LIMIT 20", [user_id] + args
@@ -170,10 +180,10 @@ def recall(storage, user_id: str, query: str, limit: int = 12, budget_chars: int
 
         # ---------- 专名路 A2：问句里的英文名（openlist、dsh…）去专名库的原文片段里找 ----------
         if names:
-            ph = " OR ".join(["value LIKE ? OR surface LIKE ?"] * len(names))
+            ph = " OR ".join(["value LIKE ? ESCAPE '\\' OR surface LIKE ? ESCAPE '\\'"] * len(names))
             args = []
             for n in names:
-                args.extend([f"%{n}%", f"%{n}%"])
+                args.extend([_like(n), _like(n)])
             for r in conn.execute(
                 f"SELECT kind, value, surface, hits FROM auto_facts WHERE user_id=? AND ({ph})"
                 f" ORDER BY hits DESC LIMIT 10", [user_id] + args
@@ -184,8 +194,8 @@ def recall(storage, user_id: str, query: str, limit: int = 12, budget_chars: int
 
         # ---------- 专名路 B：问句自带符号去原文里查 ----------
         if syms:
-            ph = " OR ".join(["content LIKE ?"] * len(syms))
-            args = [f"%{s}%" for s in syms]
+            ph = " OR ".join(["content LIKE ? ESCAPE '\\'"] * len(syms))
+            args = [_like(s) for s in syms]
             for r in conn.execute(
                 f"SELECT id, role, content, created_at FROM event_stream WHERE kind='chat' AND user_id=? AND ({ph})"
                 f" ORDER BY id DESC LIMIT ?", [user_id] + args + [MAX_EVENT_CANDIDATES]
@@ -195,15 +205,15 @@ def recall(storage, user_id: str, query: str, limit: int = 12, budget_chars: int
 
         # ---------- 关键词路：原文中文词 ----------
         if zhs:
-            ph = " OR ".join(["content LIKE ?"] * len(zhs))
-            args = [f"%{s}%" for s in zhs]
+            ph = " OR ".join(["content LIKE ? ESCAPE '\\'"] * len(zhs))
+            args = [_like(s) for s in zhs]
             # 稀有词加权：出现得越少的词，命中它越说明贴题
             import math
             w = {}
             for t in zhs:
                 df = conn.execute(
-                    "SELECT COUNT(*) FROM event_stream WHERE kind='chat' AND user_id=? AND content LIKE ?",
-                    (user_id, f"%{t}%")
+                    "SELECT COUNT(*) FROM event_stream WHERE kind='chat' AND user_id=? AND content LIKE ? ESCAPE '\\'",
+                    (user_id, _like(t))
                 ).fetchone()[0]
                 w[t] = 1.0 / (1.0 + math.log(df + 1))
             cand = []
@@ -240,10 +250,10 @@ def recall(storage, user_id: str, query: str, limit: int = 12, budget_chars: int
 
         # ---------- 摘要路：L1 / L2 ----------
         if zhs:
-            ph = " OR ".join(["(content LIKE ? OR tags LIKE ?)"] * len(zhs))
+            ph = " OR ".join(["(content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')"] * len(zhs))
             args = []
             for t in zhs:
-                args.extend([f"%{t}%", f"%{t}%"])
+                args.extend([_like(t), _like(t)])
             for r in conn.execute(
                 f"SELECT id, content FROM l2_events WHERE user_id=? AND ({ph})"
                 f" ORDER BY importance DESC, id DESC LIMIT 20", [user_id] + args
@@ -251,10 +261,10 @@ def recall(storage, user_id: str, query: str, limit: int = 12, budget_chars: int
                 remember("l2", f"l2:{r['id']}", r["content"], "摘要关键词")
                 ranks["sum"].append((f"l2:{r['id']}", "l2", None))
 
-            ph = " OR ".join(["key LIKE ? OR value LIKE ?"] * len(zhs))
+            ph = " OR ".join(["key LIKE ? ESCAPE '\\' OR value LIKE ? ESCAPE '\\'"] * len(zhs))
             args = []
             for t in zhs:
-                args.extend([f"%{t}%", f"%{t}%"])
+                args.extend([_like(t), _like(t)])
             for r in conn.execute(
                 f"SELECT id, key, value FROM l1_working WHERE user_id=? AND ({ph}) LIMIT 20",
                 [user_id] + args
@@ -264,10 +274,10 @@ def recall(storage, user_id: str, query: str, limit: int = 12, budget_chars: int
 
         # L0 常驻画像：与 L1 同级，但要独立于 L1 是否存在
         if zhs:
-            ph = " OR ".join(["key LIKE ? OR value LIKE ?"] * len(zhs))
+            ph = " OR ".join(["key LIKE ? ESCAPE '\\' OR value LIKE ? ESCAPE '\\'"] * len(zhs))
             args = []
             for t in zhs:
-                args.extend([f"%{t}%", f"%{t}%"])
+                args.extend([_like(t), _like(t)])
             l0_rows = list(conn.execute(
                 f"SELECT category, key, value FROM l0_profile WHERE user_id=? AND ({ph}) LIMIT 20",
                 [user_id] + args
