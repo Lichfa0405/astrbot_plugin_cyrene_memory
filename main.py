@@ -95,6 +95,19 @@ class CyreneMemoryPlugin(Star):
             return
         self._track(loop.create_task(self._async_embed_and_save(rid, 'l1', f"{key}: {value}")))
 
+    def _spawn_event_embed(self, rid, content: str):
+        """发起 event_stream 原文向量化（第四层），不阻塞调用方"""
+        if not rid or not content:
+            return
+        if not getattr(self, 'embedder', None) or not getattr(self.embedder, 'enabled', False):
+            return
+        import asyncio
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._track(loop.create_task(self._async_embed_and_save(rid, 'event', content)))
+
     def _spawn_l2_embed(self, rid, content: str):
         """发起 L2 向量化，不阻塞调用方；embedder 未启用或不在事件循环里就跳过"""
         if not rid or not getattr(self, 'embedder', None) or not getattr(self.embedder, 'enabled', False):
@@ -586,10 +599,18 @@ class CyreneMemoryPlugin(Star):
             try:
                 memories = self.reader.read_memories(limit=5, min_importance=0.5)
                 if memories:
-                    ls = ["### 历史记忆（只读补充）"]
+                    cutoff = ""
+                    try:
+                        cutoff = self.reader.self_cutoff()
+                    except Exception:
+                        pass
+                    head = "### 历史记忆（旧归档·只读·早于本地）"
+                    if cutoff:
+                        head += f"｜本人截止 {cutoff}"
+                    ls = [head]
                     for m in memories:
-                        tag = " [群聊]" if "global" in m["session_id"] else ""
-                        ls.append(f"-{tag} {m['content']}")
+                        tag = " [群聊提及·非本人发言]" if "global" in m["session_id"] else ""
+                        ls.append(f"- [{m.get('date', '未知日期')}]{tag} {m['content']}")
                     kept = take(ls, 0.05)
                     if len(kept) > 1:
                         parts.append("\n".join(kept))
@@ -723,6 +744,10 @@ class CyreneMemoryPlugin(Star):
                 ev_aid = None
                 if assistant_text:
                     ev_aid = self.storage.append_event("assistant", assistant_text, session=session, user_id=user_id)
+                # 第四层：原文向量化（异步，不阻塞本轮回复）
+                self._spawn_event_embed(ev_uid, user_text)
+                if ev_aid:
+                    self._spawn_event_embed(ev_aid, assistant_text)
                 # 第三层：确定性抽取（零模型调用，当轮落库）
                 self._extract_facts(user_text, "user", session, user_id, ev_uid)
                 if assistant_text:

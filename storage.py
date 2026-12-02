@@ -482,10 +482,32 @@ class CyreneStorage:
             conn.close()
 
     def get_archives(self):
+        """列出全部归档压缩包。
+
+        递归扫描 archives 目录，兼容三种历史命名：
+        - l1_archive_<时间戳>.zip        （旧版 L1 切片）
+        - l1_<起>__<止>_ID<a>-<b>.zip    （两阶段状态机）
+        - user_<uid>/raw_<a>-<b>.zip     （用户级归档，在子目录里）
+        返回相对 archives 的路径，按文件修改时间从新到旧。
+        """
         import os
         archive_dir = os.path.join(os.path.dirname(self.db_path), "archives")
-        if not os.path.exists(archive_dir): return []
-        return [f for f in os.listdir(archive_dir) if f.endswith('.zip')]
+        if not os.path.exists(archive_dir):
+            return []
+        items = []
+        for root, _dirs, files in os.walk(archive_dir):
+            for name in files:
+                if not name.lower().endswith('.zip'):
+                    continue
+                full = os.path.join(root, name)
+                rel = os.path.relpath(full, archive_dir).replace(os.sep, '/')
+                try:
+                    mtime = os.path.getmtime(full)
+                except OSError:
+                    mtime = 0
+                items.append((mtime, rel))
+        items.sort(key=lambda x: x[0], reverse=True)
+        return [rel for _mtime, rel in items]
 
 
     def get_raw_logs(self, user_id: str, limit: int = 20):
